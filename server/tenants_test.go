@@ -910,7 +910,7 @@ func TestDeleteRacingWritesNeverPanics(t *testing.T) {
 		defer close(done)
 		for i := 0; i < 200; i++ {
 			if i == 1 {
-				close(started) // Delete only after a real Add has committed
+				close(started) // Delete only after a real Write has committed
 			}
 			// ErrUserDeleted is expected once Delete lands; a panic is not.
 			tenant.store.Write(creates(tid(byte(i))))

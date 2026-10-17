@@ -19,7 +19,7 @@ import (
 // another.
 const defaultRateLimit = 10
 
-// maxBodyBytes caps request bodies. Without it, a single POST with a huge title is
+// maxBodyBytes caps request bodies. Without it, a single POST with a huge payload is
 // accepted, held in memory for the process lifetime, and re-serialized to disk on
 // every subsequent write.
 const maxBodyBytes = 1 << 20 // 1 MiB

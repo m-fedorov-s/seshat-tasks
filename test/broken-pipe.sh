@@ -413,6 +413,12 @@ parent=$(b show --json --flat | grep -o '"title":"broken parent"[^]]*]')
   || { echo "FAIL: deleting a child left its parent as: $parent"; exit 1; }
 echo "PASS: deleting a child removes it from its parent's list"
 
+set +e
+b done '#zzzzzz' 2>/dev/null; code=$?
+set -e
+[ "$code" -eq 1 ] || { echo "FAIL: done on an unreadable task exited $code, expected 1"; exit 1; }
+echo "PASS: done refuses an unreadable task"
+
 b delete '#zzzzzz'
 set +e
 check_out=$(b check)

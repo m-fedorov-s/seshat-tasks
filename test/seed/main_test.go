@@ -103,3 +103,24 @@ func TestPostWriteNonRetryableError(t *testing.T) {
 		t.Fatalf("server saw %d requests, want exactly 1 (no retry on non-429)", got)
 	}
 }
+
+// A failure after the first chunk says how much was already imported.
+func TestPostChunksReportsAPartialImport(t *testing.T) {
+	var requests int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt64(&requests, 1) > 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"error": "empty request"})
+			return
+		}
+		json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 1, Tasks: []wire.Task{}})
+	}))
+	defer srv.Close()
+
+	big := strings.Repeat("a", bodyLimit/2+10)
+	creates := []wire.Create{{ID: task.NewID(), Payload: big}, {ID: task.NewID(), Payload: big}}
+	err := postChunks(&http.Client{}, srv.URL, "test-token", creates)
+	if err == nil || !strings.Contains(err.Error(), "new user") {
+		t.Fatalf("postChunks: got %v, want a partial-import error", err)
+	}
+}

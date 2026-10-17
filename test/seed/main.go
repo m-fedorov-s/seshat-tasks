@@ -80,6 +80,22 @@ func chunks(creates []wire.Create, limit int) [][]wire.Create {
 	return out
 }
 
+// postChunks writes creates chunk by chunk. A failure after earlier chunks were written leaves a
+// partial import, which the error says.
+func postChunks(client *http.Client, url, token string, creates []wire.Create) error {
+	done := 0
+	for _, c := range chunks(creates, bodyLimit) {
+		if err := postWrite(client, url, token, wire.WriteRequest{Create: c}); err != nil {
+			if done > 0 {
+				return fmt.Errorf("import: %v: %d of %d tasks were already imported; redo the import on a new user", err, done, len(creates))
+			}
+			return fmt.Errorf("import: %v", err)
+		}
+		done += len(c)
+	}
+	return nil
+}
+
 // postWrite posts one write request, retrying the SAME request on a 429 with a fixed
 // backoff. Any other non-200 status is returned immediately as an error.
 func postWrite(client *http.Client, url, token string, req wire.WriteRequest) error {
@@ -141,10 +157,8 @@ func main() {
 
 	creates := importTasks(old.Tasks)
 	client := &http.Client{Timeout: 30 * time.Second}
-	for _, c := range chunks(creates, bodyLimit) {
-		if err := postWrite(client, *url, *token, wire.WriteRequest{Create: c}); err != nil {
-			die("import: %v", err)
-		}
+	if err := postChunks(client, *url, *token, creates); err != nil {
+		die("%v", err)
 	}
 	fmt.Fprintf(os.Stderr, "seeded %d tasks\n", len(creates))
 }

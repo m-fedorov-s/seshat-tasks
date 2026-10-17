@@ -200,7 +200,7 @@ func subtreeHasOpen(t task.Task, ix *Index, seen map[string]bool) bool {
 	for _, cid := range t.Content.ChildIDs {
 		child, ok := ix.Get(cid)
 		if !ok {
-			continue // dangling child id: the server forbids it, but do not crash
+			continue // dangling child id: do not crash
 		}
 		if subtreeHasOpen(child, ix, seen) {
 			return true

@@ -182,8 +182,7 @@ func TestRankSinksClosedTasks(t *testing.T) {
 	}
 }
 
-// A malformed forest must not hang the bot. The server validates against cycles,
-// but a client that trusts that absolutely is one bug away from an infinite loop.
+// A malformed forest must not hang the bot: the server does not check the forest.
 func TestSubtreeWalkToleratesACycle(t *testing.T) {
 	tasks := []task.Task{
 		mk("a", withChildren("b")),

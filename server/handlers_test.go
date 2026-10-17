@@ -340,7 +340,7 @@ func TestWriteRefusesBadBodiesWith400(t *testing.T) {
 	srv, alice, _ := newTestServer(t)
 	for name, body := range map[string]string{
 		"not JSON":            `{not json`,
-		"a misspelt list":     `{"updates":[{"id":"` + tid(1) + `","expected_version":1,"payload":"x"}]}`,
+		"a misspelt list":     `{"create":[{"id":"` + tid(1) + `","payload":"x"}],"updates":[{"id":"` + tid(2) + `","expected_version":1,"payload":"x"}]}`,
 		"an unknown op key":   `{"create":[{"id":"` + tid(1) + `","payload":"x","content":{}}]}`,
 		"no operation at all": `{}`,
 	} {

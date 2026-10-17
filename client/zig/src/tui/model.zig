@@ -538,8 +538,7 @@ fn sharedEvent(m: *Model, ev: Event) !Command {
             try recompute(m);
             try m.setStatus("created — set a priority, or escape to the list", .{});
         },
-        // A delete is the one mutation whose effect is not confined to the task
-        // written: the server promotes the children, so the only honest way to
+        // A delete rewrites the lists that held the task, so the only honest way to
         // learn the new shape of the forest is to ask for it.
         .delete_ok => {
             if (m.in_flight == .delete) {
@@ -928,7 +927,7 @@ fn openPrompt(m: *Model, which: Prompt) !void {
 }
 
 // `x`: the prompt carries ONLY the (already interned) id. The number of children
-// the server will promote is read out of `m.tasks` again when `y` is pressed, so
+// the delete will promote is read out of `m.tasks` again when `y` is pressed, so
 // a refresh landing while the prompt is open cannot leave the user confirming
 // against a count that has stopped being true.
 fn openConfirmDelete(m: *Model) !void {
@@ -3243,6 +3242,7 @@ test "y sends the delete with every list that holds the task, at the versions on
     try std.testing.expectEqual(@as(usize, 1), w.update.len);
     try std.testing.expectEqualStrings("p", w.update[0].id);
     try std.testing.expectEqual(@as(u64, 4), w.update[0].meta.version);
+    try std.testing.expectEqual(NOW, w.update[0].meta.updated_at);
 }
 
 test "a commit carries the task stamped with the clock" {

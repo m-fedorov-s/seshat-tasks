@@ -309,14 +309,14 @@ func TestCapturePrefixesANoteWhenGiven(t *testing.T) {
 func TestCaptureSurfacesServerErrorText(t *testing.T) {
 	b, f, done := botWithServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
-		w.Write([]byte(`{"error":"title must be non-empty"}`))
+		w.Write([]byte(`{"error":"empty request"}`))
 	})
 	defer done()
 
 	if err := b.Capture(context.Background(), 42, "sekrit", "x", ""); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.sent) != 1 || !strings.Contains(f.sent[0].Text, "title must be non-empty") {
+	if len(f.sent) != 1 || !strings.Contains(f.sent[0].Text, "empty request") {
 		t.Errorf("server error text was not surfaced verbatim: %+v", f.sent)
 	}
 }

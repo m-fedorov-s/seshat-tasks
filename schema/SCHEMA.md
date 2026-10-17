@@ -53,8 +53,10 @@ payload is then decoded on its own:
 | no JSON object, or a known key with the wrong JSON type | an unreadable task |
 
 An unreadable task is listed as a placeholder, ranked after every other task. It can be
-deleted, never updated. Integers written as floats, keys that differ only in case and lone
-UTF-16 surrogates are out of contract: clients never write them.
+deleted, never updated. Integers written as floats, keys that differ only in case, lone
+UTF-16 surrogates, a key repeated with `null` as the later value (`{"title":"x","title":null}`)
+and a `null` element inside `child_ids` or `tags` are out of contract: clients never write them,
+and Go and Zig read them differently.
 
 ## Writing
 
