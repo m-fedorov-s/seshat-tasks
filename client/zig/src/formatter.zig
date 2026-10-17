@@ -102,7 +102,7 @@ pub fn render(out: *std.Io.Writer, opts: RenderOptions, now: i64, toplevel: []co
             for (toplevel) |t| {
                 // Root line: <glyph> <title> #<tail>
                 const root_col = sgr.style(display.priorityStyle(t.content.priority));
-                try out.print("{s}{s} {s}", .{ root_col, display.statusGlyph(t.content.status), display.truncate(t.content.title, opts.width) });
+                try out.print("{s}{s} {s}", .{ root_col, display.statusGlyph(t.content.status), display.truncate(display.title(t), opts.width) });
                 try out.writeAll(" ");
                 try writeHandle(out, sgr, t.id, opts.handle_len);
                 try out.writeAll("\n");
@@ -115,7 +115,7 @@ pub fn render(out: *std.Io.Writer, opts: RenderOptions, now: i64, toplevel: []co
                         const connector = if (is_last) "└─" else "├─";
                         if (idx.by_id.get(cid)) |child| {
                             const child_col = sgr.style(display.taskStyle(child.content.status, child.content.priority));
-                            try out.print("  {s} {s}{s} {s}", .{ connector, child_col, display.statusGlyph(child.content.status), display.truncate(child.content.title, opts.width) });
+                            try out.print("  {s} {s}{s} {s}", .{ connector, child_col, display.statusGlyph(child.content.status), display.truncate(display.title(child), opts.width) });
                             try out.writeAll(" ");
                             try writeHandle(out, sgr, child.id, opts.handle_len);
                             try out.writeAll("\n");
@@ -134,7 +134,7 @@ pub fn render(out: *std.Io.Writer, opts: RenderOptions, now: i64, toplevel: []co
             for (toplevel) |t| {
                 // Root header line: {open}{glyph}  {title} #handle\n
                 const root_col = sgr.style(display.taskStyle(t.content.status, t.content.priority));
-                try out.print("{s}{s}  {s}", .{ root_col, display.statusGlyph(t.content.status), display.truncate(t.content.title, opts.width) });
+                try out.print("{s}{s}  {s}", .{ root_col, display.statusGlyph(t.content.status), display.truncate(display.title(t), opts.width) });
                 try out.writeAll(" ");
                 try writeHandle(out, sgr, t.id, opts.handle_len);
                 try out.writeAll("\n");
@@ -160,7 +160,7 @@ pub fn render(out: *std.Io.Writer, opts: RenderOptions, now: i64, toplevel: []co
 
                         if (idx.by_id.get(cid)) |child| {
                             const child_col = sgr.style(display.taskStyle(child.content.status, child.content.priority));
-                            try out.print("   {s}{s}{s}  {s}", .{ connector, child_col, display.statusGlyph(child.content.status), display.truncate(child.content.title, opts.width) });
+                            try out.print("   {s}{s}{s}  {s}", .{ connector, child_col, display.statusGlyph(child.content.status), display.truncate(display.title(child), opts.width) });
                             try out.writeAll(" ");
                             try writeHandle(out, sgr, child.id, opts.handle_len);
                             try out.writeAll("\n");

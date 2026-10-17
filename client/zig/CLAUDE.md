@@ -134,8 +134,9 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   by content. Two tests: every blob is non-empty, and the fish completion carries an
   `-a <subcommand>` entry for every subcommand (a drift alarm — the completions are hand-written).
 - `src/core/view.zig` — the pure view layer: `Index` (id→Task + which ids are referenced as
-  children, for root-ness), `Filters` + `select` (AND-combined `is_root`/tag/status/overdue),
-  sort `Strategy` + `rank` (completed sink, stable `created_at,id` tiebreak), the time-aware
+  children, for root-ness), `Filters` + `select` (AND-combined `is_root`/tag/status/overdue;
+  `unreachable_on_top`, set by `show` only, also keeps every task no root reaches),
+  sort `Strategy` + `rank` (unreadable last, completed sink, stable `created_at,id` tiebreak), the time-aware
   `urgency` score (which compares durations, so the UTC offset cancels and must not be threaded
   in), `resolve` (id **suffix/tail** → unique task), `minUniqueSuffixLen` (shortest unique tail
   length), and `limitRows` (`show --limit N`: caps the ranked top-level slice at N *rendered
@@ -158,6 +159,7 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   `patchFromArgs` (takes `offset_minutes`) turn `ParsedArgs` into a `Patch` (`--tags` comma-split
   here; unknown status/priority/date → `BuildError`).
 - `src/core/display.zig` — shared presentation logic, no styling: `statusGlyph`, `priorityLabel`,
+  `title` (the placeholder for an unreadable task or a blank title),
   `truncate` (codepoint-safe, never splits a UTF-8 codepoint), `formatDate(buf, unix_seconds,
   offset_minutes)`, `handleText(buf, id, len)` (an unstyled `#<tail>`, lower-cased — the caller
   wraps it in dim), `dueWording(buf, due_at, now, completed, offset_minutes)` (a `DueWording`
@@ -197,8 +199,15 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   defaults to `"+00:00"`; malformed value is a hard startup error, not a silent fallback),
   `offset_minutes` (derived from `utc_offset`). `max_lines` was deleted (dead since the fish client
   was retired); `.ignore_unknown_fields = true` means an old config that still carries it loads fine.
-- `src/core/task.zig` — `Task = { id, content, meta }` matching `schema/SCHEMA.md`. `Status`/
-  `Priority` are string enums with an unknown-value `jsonParse` fallback.
+- `src/core/task.zig` — the in-memory `Task = { id, content, meta, unreadable }`: `meta.version`
+  comes from the envelope, the rest from the payload. `fromWire` decodes one payload by
+  `schema/SCHEMA.md`'s reading rules (an all-optional struct parsed with `.use_last`; a
+  decode error gives an unreadable task carrying its raw text), `encodePayload` writes one.
+  `Status`/`Priority` are string enums with an unknown-value `jsonParse` fallback.
+- `src/core/rules.zig` — the client-side rules the server does not enforce, pure: `encodeId`
+  (16 random bytes the caller supplies → the 26-character ULID text), `created`/`edited` (the
+  timestamp rules), `Write` + `planDelete`, `unreachableSet`, and `problems` (what `seshat
+  check` reports).
 - `src/api/client.zig` — `Client`: fetch (plain GET) / add / update (batch) / delete over HTTP.
   No cache (scope A) — every fetch hits the server. Written for a **long-lived caller**, not just
   the one-shot CLI:
@@ -347,7 +356,8 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   `render.drawPrompt` puts it right-aligned on the prompt's line. Both of those handlers keep
   the prompt open *on purpose* so the typo can be fixed in place; a message that never renders
   makes Enter look like a dead key.
-- `src/schema_test.zig` — round-trips the shared `schema/fixtures/` against `Task` (run by
+- `src/schema_test.zig` — decodes `schema/fixtures/payload/` and checks `rules.problems`
+  against `schema/fixtures/forest/` (run by
   `make schema-test` alongside the Go side).
 
 ## Zig 0.16 API notes (learned the hard way)

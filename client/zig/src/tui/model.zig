@@ -287,6 +287,7 @@ pub const Model = struct {
                 .scheduled_at = src.content.scheduled_at,
             },
             .meta = src.meta,
+            .unreadable = if (src.unreadable) |raw| try a.dupe(u8, raw) else null,
         };
 
         // Build the new Index BEFORE anything old is torn down. Its maps use gpa
@@ -866,6 +867,7 @@ fn pageBy(m: *Model, dir: Dir) !void {
 fn cycleStatus(m: *Model) !Command {
     if (try refuseIfBusy(m)) return .none;
     const target = cursorTask(m) orelse return .none;
+    if (try refuseIfUnreadable(m, target)) return .none;
     const next: Status = switch (target.content.status) {
         // Closing a task is what the key is FOR, so both open states go straight
         // to done rather than stepping through each other. The two terminal
@@ -875,6 +877,13 @@ fn cycleStatus(m: *Model) !Command {
         .done, .cancelled => .todo,
     };
     const content = edit.applyPatch(target.content, .{ .status = .{ .set = next } });
+    // A status change sets the task's user fields, so it is validated like any edit.
+    edit.validate(content) catch |err| switch (err) {
+        error.EmptyTitle => {
+            try m.setStatus("a title cannot be empty", .{});
+            return .none;
+        },
+    };
     const id = m.cursor_id.?; // proven non-null by `cursorTask` resolving
     // An EMPTY `.external` editor. The slot keeps the shape every other commit
     // uses, so `commit_ok`/`conflict`/`request_failed` need no new case; and an
@@ -1087,6 +1096,7 @@ fn fieldMode(allocator: std.mem.Allocator, m: *Model, f: FieldId, ev: Event) !Co
         // "exactly one live editor" an invariant rather than a coincidence.
         .enter => {
             if (try refuseIfBusy(m)) return .none;
+            if (try refuseIfUnreadable(m, cursorTask(m))) return .none;
             return openEditor(allocator, m, f);
         },
         // No editor is live in `.field`, but clearMode is the one sanctioned way
@@ -1119,6 +1129,14 @@ fn fieldMode(allocator: std.mem.Allocator, m: *Model, f: FieldId, ev: Event) !Co
 fn refuseIfBusy(m: *Model) !bool {
     if (m.in_flight == .none) return false;
     try m.setStatus("still saving…", .{});
+    return true;
+}
+
+// An unreadable task can be deleted, never updated.
+fn refuseIfUnreadable(m: *Model, target: ?Task) !bool {
+    const t_ = target orelse return false;
+    if (t_.unreadable == null) return false;
+    try m.setStatus("this task is unreadable — it can only be deleted", .{});
     return true;
 }
 
@@ -3108,6 +3126,41 @@ test "space cycles every one of the four statuses" {
         try std.testing.expect(h.last == .commit);
         try std.testing.expectEqual(c.to, h.last.commit.content.status);
     }
+}
+
+test "space refuses a task whose title is blank" {
+    const a = std.testing.allocator;
+    var blank = t("b", .none, .todo, null, &.{});
+    blank.content.title = " ";
+    var tasks = [_]Task{blank};
+    var h: TestHarness = undefined;
+    try h.setup(a, &tasks);
+    defer h.deinit();
+    try h.key(.{ .char = ' ' });
+    try std.testing.expect(h.last == .none);
+    try std.testing.expectEqualStrings("a title cannot be empty", h.m.status());
+}
+
+test "an unreadable task refuses space and every editor, but not x" {
+    const a = std.testing.allocator;
+    var broken = t("u", .none, .todo, null, &.{});
+    broken.content.title = "";
+    broken.unreadable = "not json";
+    var tasks = [_]Task{broken};
+    var h: TestHarness = undefined;
+    try h.setup(a, &tasks);
+    defer h.deinit();
+    try std.testing.expectEqualStrings("not json", h.m.tasks[0].unreadable.?);
+
+    try h.key(.{ .char = ' ' });
+    try std.testing.expect(h.last == .none);
+    try std.testing.expect(std.mem.indexOf(u8, h.m.status(), "unreadable") != null);
+    try h.key(.enter); // into the fields
+    try h.key(.enter); // open the title editor
+    try std.testing.expect(h.m.mode == .field);
+    try h.key(.escape);
+    try h.key(.{ .char = 'x' });
+    try std.testing.expect(h.m.mode == .confirm_delete);
 }
 
 test "x opens a confirm reporting how many children get promoted; n cancels" {

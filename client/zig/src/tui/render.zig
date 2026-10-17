@@ -381,7 +381,7 @@ fn drawRow(win: vaxis.Window, m: *const Model, row: ledger.Row, y: u16, is_curso
     // and means "no room left at all", which only happens now when the row has no
     // columns left for text of any kind. Do NOT "fix" this in `display.truncate`;
     // fix it here.
-    const title: []const u8 = if (budget == 0) "" else display.truncate(t.content.title, budget);
+    const title: []const u8 = if (budget == 0) "" else display.truncate(display.title(t), budget);
     col = put(win, y, col, title, base_vx);
 
     if (show_badge) {
@@ -495,7 +495,7 @@ fn drawFieldValue(
     var col = col_in;
 
     switch (f) {
-        .title => _ = put(win, y, col, t.content.title, onCursor(vxStyle(display.taskStyle(t.content.status, t.content.priority)), is_focus)),
+        .title => _ = put(win, y, col, display.title(t), onCursor(vxStyle(display.taskStyle(t.content.status, t.content.priority)), is_focus)),
         .description => {
             if (t.content.description.len == 0) {
                 _ = put(win, y, col, "(no description) — ⏎ on description to add", dim);

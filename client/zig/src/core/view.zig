@@ -1,5 +1,6 @@
 const std = @import("std");
 const taskmod = @import("task.zig");
+const rules = @import("rules.zig");
 const Task = taskmod.Task;
 const Status = taskmod.Status;
 
@@ -52,6 +53,9 @@ test "index identifies roots" {
 
 pub const Filters = struct {
     roots_only: bool = true,
+    // With roots_only, also keep every task no root reaches (the CLI's `show`). The TUI
+    // lists those under a header of its own instead.
+    unreachable_on_top: bool = false,
     tags: []const []const u8 = &.{},
     statuses: []const Status = &.{},
     overdue: bool = false,
@@ -248,8 +252,13 @@ pub fn select(allocator: std.mem.Allocator, tasks: []const Task, idx: *const Ind
     if (f.roots_only) {
         var seen = std.StringHashMap(void).init(allocator);
         defer seen.deinit();
+        var unreachable_ = if (f.unreachable_on_top)
+            try rules.unreachableSet(allocator, tasks)
+        else
+            std.StringHashMap(void).init(allocator);
+        defer unreachable_.deinit();
         for (tasks) |t| {
-            if (!idx.isRoot(t.id)) continue;
+            if (!idx.isRoot(t.id) and !unreachable_.contains(t.id)) continue;
             seen.clearRetainingCapacity();
             if (try subtreeMatches(t, idx, f, now, &seen)) try list.append(allocator, t);
         }
@@ -327,6 +336,43 @@ test "rank: priority strategy with completed sink and stable tiebreak" {
     try std.testing.expectEqualStrings("d", tasks[3].id);
 }
 
+test "select keeps unreachable tasks at the top level only when asked" {
+    const a = std.testing.allocator;
+    var tasks = [_]Task{
+        .{ .id = "r", .content = .{ .title = "r" }, .meta = .{} },
+        .{ .id = "x", .content = .{ .title = "x" }, .meta = .{} },
+        .{ .id = "y", .content = .{ .title = "y" }, .meta = .{} },
+    };
+    tasks[1].content.child_ids = @constCast(&[_][]const u8{"y"});
+    tasks[2].content.child_ids = @constCast(&[_][]const u8{"x"});
+    var idx = try Index.build(a, &tasks);
+    defer idx.deinit();
+
+    const roots = try select(a, &tasks, &idx, .{}, 0);
+    defer a.free(roots);
+    try std.testing.expectEqual(@as(usize, 1), roots.len);
+
+    const top = try select(a, &tasks, &idx, .{ .unreachable_on_top = true }, 0);
+    defer a.free(top);
+    try std.testing.expectEqual(@as(usize, 3), top.len);
+}
+
+test "rank and rankByScore put unreadable tasks after every other, done ones included" {
+    var tasks = [_]Task{
+        .{ .id = "u", .content = .{ .title = "" }, .meta = .{}, .unreadable = "not json" },
+        .{ .id = "d", .content = .{ .title = "d", .status = .done }, .meta = .{ .created_at = 5 } },
+        .{ .id = "o", .content = .{ .title = "o" }, .meta = .{ .created_at = 9 } },
+    };
+    rank(&tasks, .created, 100);
+    try std.testing.expectEqualStrings("o", tasks[0].id);
+    try std.testing.expectEqualStrings("d", tasks[1].id);
+    try std.testing.expectEqualStrings("u", tasks[2].id);
+
+    var again = [_]Task{ tasks[2], tasks[0] };
+    try rankByScore(std.testing.allocator, &again, &.{ 9, 0 }, &.{ false, false }, .urgency, 100);
+    try std.testing.expectEqualStrings("o", again[0].id);
+}
+
 test "rank: title strategy is case-insensitive" {
     const now: i64 = 0;
     var tasks = [_]Task{
@@ -381,8 +427,15 @@ fn strategyDiffers(ctx: RankCtx, a: Task, b: Task) ?bool {
     };
 }
 
+// Unreadable tasks rank after every other; their created_at of 0 would rank them as old.
+fn unreadableLast(a: Task, b: Task) ?bool {
+    if ((a.unreadable == null) == (b.unreadable == null)) return null;
+    return a.unreadable == null;
+}
+
 // true if a should sort before b.
 fn lessThan(ctx: RankCtx, a: Task, b: Task) bool {
+    if (unreadableLast(a, b)) |ord| return ord;
     // 1. completed always sinks
     const ca = isCompleted(a);
     const cb = isCompleted(b);
@@ -405,6 +458,7 @@ pub fn rank(tasks: []Task, strategy: Strategy, now: i64) void {
 const Ranked = struct { t: Task, score: i64, complete: bool };
 
 fn rankedLessThan(ctx: RankCtx, a: Ranked, b: Ranked) bool {
+    if (unreadableLast(a.t, b.t)) |ord| return ord;
     if (a.complete != b.complete) return !a.complete;
     switch (ctx.strategy) {
         .urgency => if (a.score != b.score) return a.score > b.score,
