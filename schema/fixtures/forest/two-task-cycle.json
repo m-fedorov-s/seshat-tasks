@@ -1,0 +1,1 @@
+{"children":{"A":["B"],"B":["A"]},"violations":[{"kind":"unreachable","ids":["A"]},{"kind":"unreachable","ids":["B"]}]}

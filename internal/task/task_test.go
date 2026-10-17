@@ -1,8 +1,11 @@
 package task
 
 import (
-	"encoding/json"
+	"reflect"
+	"strings"
 	"testing"
+
+	"seshat/internal/wire"
 )
 
 func TestStatusValid(t *testing.T) {
@@ -28,31 +31,46 @@ func TestPriorityValid(t *testing.T) {
 	}
 }
 
-func TestTaskJSONRoundTrip(t *testing.T) {
-	due := int64(1718200000)
-	in := Task{
-		ID: "01J9Z3K7QABCDEF0123456789",
-		Content: Content{
-			Title: "Prepare omelet", Description: "", Status: StatusTodo, Priority: PriorityMedium,
-			ChildIDs: []string{"01J...A"}, Tags: []string{"cooking"}, DueAt: &due, ScheduledAt: nil,
-		},
-		Meta: Meta{CreatedAt: 1718100000, UpdatedAt: 1718100000, CompletedAt: nil, Version: 3},
+func TestPayloadRoundTrip(t *testing.T) {
+	due, done := int64(1718200000), int64(1718150000)
+	in := Task{ID: "A", Content: Content{
+		Title: "Prepare <omelet>", Description: "d", Status: StatusDone, Priority: PriorityHigh,
+		ChildIDs: []string{"B"}, Tags: []string{"cooking"}, DueAt: &due,
+	}, Meta: Meta{CreatedAt: 1718100000, UpdatedAt: 1718150000, CompletedAt: &done, Version: 3}}
+	out := FromWire(wire.Task{ID: "A", Version: 3, Payload: EncodePayload(in)})
+	if !reflect.DeepEqual(out, in) {
+		t.Fatalf("round trip:\n got %+v\nwant %+v", out, in)
 	}
-	b, err := json.Marshal(in)
-	if err != nil {
+}
+
+func TestEncodePayloadWritesArraysNotNull(t *testing.T) {
+	p := EncodePayload(Task{Content: Content{Title: "t", Status: StatusTodo, Priority: PriorityNone}})
+	if !strings.HasPrefix(p, "{") || !strings.Contains(p, `"child_ids":[]`) || !strings.Contains(p, `"tags":[]`) {
+		t.Fatalf("payload = %s", p)
+	}
+}
+
+// encoding/json leaves a nil pointer for `null`; Zig refuses it like any non-object.
+func TestFromWireRefusesANonObject(t *testing.T) {
+	for _, p := range []string{"null", "[]", `"title"`, "1"} {
+		if !FromWire(wire.Task{ID: "A", Version: 1, Payload: p}).Unreadable {
+			t.Errorf("payload %s read as readable", p)
+		}
+	}
+}
+
+func TestValidate(t *testing.T) {
+	ok := Content{Title: "t", Status: StatusTodo, Priority: PriorityNone}
+	if err := Validate(ok); err != nil {
 		t.Fatal(err)
 	}
-	var out Task
-	if err := json.Unmarshal(b, &out); err != nil {
-		t.Fatal(err)
-	}
-	if out.ID != in.ID || out.Content.Title != in.Content.Title || out.Meta.Version != 3 {
-		t.Fatalf("round trip mismatch: %+v", out)
-	}
-	if out.Content.DueAt == nil || *out.Content.DueAt != due {
-		t.Fatal("due_at lost in round trip")
-	}
-	if out.Content.ScheduledAt != nil {
-		t.Fatal("scheduled_at should be nil")
+	for _, c := range []Content{
+		{Title: " \t\r\n", Status: StatusTodo, Priority: PriorityNone},
+		{Title: "t", Status: "snoozed", Priority: PriorityNone},
+		{Title: "t", Status: StatusTodo, Priority: "critical"},
+	} {
+		if Validate(c) == nil {
+			t.Errorf("Validate(%+v) = nil", c)
+		}
 	}
 }

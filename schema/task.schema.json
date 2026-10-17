@@ -4,37 +4,30 @@
   "$defs": {
     "status": { "enum": ["todo", "in_progress", "done", "cancelled"] },
     "priority": { "enum": ["none", "low", "medium", "high"] },
-    "content": {
+    "payload": {
       "type": "object",
-      "required": ["title", "status", "priority", "child_ids", "tags"],
+      "required": ["title", "status", "priority", "child_ids", "tags", "created_at", "updated_at"],
       "properties": {
-        "title": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "pattern": "[^ \\t\\r\\n]" },
         "description": { "type": "string" },
         "status": { "$ref": "#/$defs/status" },
         "priority": { "$ref": "#/$defs/priority" },
         "child_ids": { "type": "array", "items": { "type": "string" } },
         "tags": { "type": "array", "items": { "type": "string" } },
         "due_at": { "type": ["integer", "null"] },
-        "scheduled_at": { "type": ["integer", "null"] }
-      }
-    },
-    "meta": {
-      "type": "object",
-      "required": ["created_at", "updated_at", "version"],
-      "properties": {
+        "scheduled_at": { "type": ["integer", "null"] },
         "created_at": { "type": "integer" },
         "updated_at": { "type": "integer" },
-        "completed_at": { "type": ["integer", "null"] },
-        "version": { "type": "integer", "minimum": 0 }
+        "completed_at": { "type": ["integer", "null"] }
       }
     },
     "task": {
       "type": "object",
-      "required": ["id", "content", "meta"],
+      "required": ["id", "version", "payload"],
       "properties": {
-        "id": { "type": "string", "minLength": 1 },
-        "content": { "$ref": "#/$defs/content" },
-        "meta": { "$ref": "#/$defs/meta" }
+        "id": { "type": "string", "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
+        "version": { "type": "integer", "minimum": 1 },
+        "payload": { "type": "string", "minLength": 1 }
       }
     }
   },

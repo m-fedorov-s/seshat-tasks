@@ -1,0 +1,1 @@
+{"children":{"R":["A","A","X"],"S":["A"],"A":[],"C":["D"],"D":["C"]},"violations":[{"kind":"duplicate","ids":["R","A"]},{"kind":"dangling","ids":["R","X"]},{"kind":"multi_parent","ids":["A"]},{"kind":"unreachable","ids":["C"]},{"kind":"unreachable","ids":["D"]}]}
