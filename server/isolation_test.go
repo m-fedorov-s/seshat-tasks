@@ -10,10 +10,6 @@ import (
 )
 
 // isolation_test.go — spec §11 "handlers_test.go" cross-tenant rows.
-//
-// The two tenants mint ids from DISJOINT namespaces ("a1…" / "b1…") — newTestServer
-// guarantees it. Without that, "Bob names Alice's id" is indistinguishable from "Bob
-// names his own id" and every assertion in this file would pass for the wrong reason.
 
 // stateVersion fetches a tenant's own state_version via GET /api/tasks/get.
 func stateVersion(t *testing.T, srv *Server, u testUser) uint64 {
@@ -32,26 +28,26 @@ func stateVersion(t *testing.T, srv *Server, u testUser) uint64 {
 }
 
 // TestCrossTenantIdsAreNotFound pins that a task id is only meaningful inside the
-// tenant that minted it: Bob cannot update, delete, or even see Alice's task by id,
+// tenant that holds it: Bob cannot update, delete, or even see Alice's task by id,
 // and Alice's copy is untouched by his attempts.
 func TestCrossTenantIdsAreNotFound(t *testing.T) {
 	srv, alice, bob := newTestServer(t)
-	at := addTask(t, srv, alice, "alice's")
+	at := createTask(t, srv, alice, tid(1), "alice's")
 
-	rr := do(t, srv, "POST", "/api/tasks/update", bob.token,
-		`{"updates":[{"id":"`+at.ID+`","expected_version":1,"content":{"title":"stolen","status":"todo","priority":"none"}}]}`, nil)
+	rr := do(t, srv, "POST", "/api/tasks/write", bob.token,
+		`{"update":[{"id":"`+at.ID+`","expected_version":1,"payload":"stolen"}]}`, nil)
 	if rr.Code != http.StatusNotFound {
 		t.Fatalf("Bob update Alice's task: expected 404, got %d: %s", rr.Code, rr.Body.String())
 	}
 
-	rr = do(t, srv, "POST", "/api/tasks/delete", bob.token, `{"id":"`+at.ID+`"}`, nil)
+	rr = do(t, srv, "POST", "/api/tasks/write", bob.token, `{"delete":[{"id":"`+at.ID+`","expected_version":1}]}`, nil)
 	if rr.Code != http.StatusNotFound {
 		t.Fatalf("Bob delete Alice's task: expected 404, got %d: %s", rr.Code, rr.Body.String())
 	}
 
 	// Bob owns a task of his own too: a positive control, so the absence of Alice's
 	// id below proves the list is populated and filtered, not just empty.
-	bt := addTask(t, srv, bob, "bob's")
+	bt := createTask(t, srv, bob, tid(2), "bob's")
 
 	rr = do(t, srv, "GET", "/api/tasks/get", bob.token, "", nil)
 	if rr.Code != http.StatusOK {
@@ -62,55 +58,23 @@ func TestCrossTenantIdsAreNotFound(t *testing.T) {
 		t.Fatalf("Bob's task list should contain %s and not %s: %s", bt.ID, at.ID, body)
 	}
 
-	if got := alice.store.Snapshot().Tasks[at.ID].Content.Title; got != "alice's" {
-		t.Fatalf("Alice's task was mutated by Bob's failed attempts: title = %q", got)
+	if got := alice.store.Snapshot().Tasks[at.ID]; got != at {
+		t.Fatalf("Alice's task was mutated by Bob's failed attempts: %+v", got)
 	}
 }
 
-// TestCrossTenantReferencesAreRejectedWithoutSideEffects pins that a cross-tenant
-// reference is rejected before either store is touched, whether it's used as a
-// parent_id on add or planted in child_ids on update.
-func TestCrossTenantReferencesAreRejectedWithoutSideEffects(t *testing.T) {
+// Ids are scoped to the user: Bob can create the id Alice holds, which also shows that a
+// create learns nothing about another user's ids.
+func TestTheSameIDUnderTwoUsers(t *testing.T) {
 	srv, alice, bob := newTestServer(t)
-	at := addTask(t, srv, alice, "alice's")
-	bt := addTask(t, srv, bob, "bob's")
-	svA, svB := stateVersion(t, srv, alice), stateVersion(t, srv, bob)
+	at := createTask(t, srv, alice, tid(1), "alice's")
+	bt := createTask(t, srv, bob, tid(1), "bob's")
 
-	// Bob adds a child under Alice's task: the parent lookup is inside Bob's store
-	// only, so Alice's id is simply not found there.
-	rr := do(t, srv, "POST", "/api/tasks/add", bob.token,
-		`{"content":{"title":"x","status":"todo","priority":"none"},"parent_id":"`+at.ID+`"}`, nil)
-	if rr.Code != http.StatusNotFound {
-		t.Fatalf("Bob add under Alice's task: expected 404, got %d: %s", rr.Code, rr.Body.String())
+	if got := alice.store.Snapshot().Tasks[tid(1)]; got != at {
+		t.Fatalf("Alice's task = %+v, want %+v", got, at)
 	}
-
-	// Bob names Alice's id in child_ids: it exists (in Alice's store, not his), so
-	// this trips the dangling_child invariant rather than a plain not-found.
-	rr = do(t, srv, "POST", "/api/tasks/update", bob.token,
-		`{"updates":[{"id":"`+bt.ID+`","expected_version":1,"content":{"title":"bob's","status":"todo","priority":"none","child_ids":["`+at.ID+`"]}}]}`, nil)
-	if rr.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("Bob's dangling child_ids: expected 422, got %d: %s", rr.Code, rr.Body.String())
-	}
-	if !strings.Contains(rr.Body.String(), "dangling_child") {
-		t.Fatalf("expected dangling_child in body, got %s", rr.Body.String())
-	}
-
-	// Neither side moved: no partial mutation leaked out of either rejected request.
-	if got := stateVersion(t, srv, alice); got != svA {
-		t.Fatalf("Alice's state_version moved: got %d, want %d", got, svA)
-	}
-	if got := stateVersion(t, srv, bob); got != svB {
-		t.Fatalf("Bob's state_version moved: got %d, want %d", got, svB)
-	}
-	if got := alice.store.Snapshot().Tasks[at.ID].Meta.Version; got != 1 {
-		t.Fatalf("Alice's task version moved: got %d, want 1", got)
-	}
-	bobTask := bob.store.Snapshot().Tasks[bt.ID]
-	if bobTask.Meta.Version != 1 {
-		t.Fatalf("Bob's task version moved: got %d, want 1", bobTask.Meta.Version)
-	}
-	if len(bobTask.Content.ChildIDs) != 0 {
-		t.Fatalf("Bob's task acquired a child: %v", bobTask.Content.ChildIDs)
+	if got := bob.store.Snapshot().Tasks[tid(1)]; got != bt || got.Payload != "bob's" {
+		t.Fatalf("Bob's task = %+v", got)
 	}
 }
 
@@ -129,7 +93,7 @@ func TestETagIsPerTenant(t *testing.T) {
 		t.Fatalf("Bob's initial get returned no ETag")
 	}
 
-	addTask(t, srv, alice, "alice writes")
+	createTask(t, srv, alice, tid(1), "alice writes")
 
 	if got := do(t, srv, "GET", "/api/tasks/get", bob.token, "", nil).Header().Get("ETag"); got != bobETag {
 		t.Fatalf("Bob's ETag moved after Alice's write: got %q, want %q", got, bobETag)
@@ -147,7 +111,7 @@ func TestETagIsPerTenant(t *testing.T) {
 // token's access on the very next request, and only that user's.
 func TestDeletedUserTokenIsRejectedImmediately(t *testing.T) {
 	srv, alice, bob := newTestServer(t)
-	addTask(t, srv, alice, "a")
+	createTask(t, srv, alice, tid(1), "a")
 
 	var buf bytes.Buffer
 	prev := log.Writer()

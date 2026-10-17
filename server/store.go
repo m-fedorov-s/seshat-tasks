@@ -4,13 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
-	"time"
 
 	"github.com/oklog/ulid/v2"
 	bolt "go.etcd.io/bbolt"
 
-	"seshat/internal/task"
+	"seshat/internal/wire"
 )
 
 // ErrNotFound is returned when a referenced task id does not exist (HTTP 404).
@@ -21,8 +21,9 @@ type ValidationError struct{ Msg string }
 
 func (e *ValidationError) Error() string { return e.Msg }
 
-// ConflictError reports an optimistic-concurrency version mismatch (HTTP 409).
-type ConflictError struct{ Conflicts []task.Task }
+// ConflictError reports an optimistic-concurrency failure (HTTP 409), with the stored
+// tasks the request conflicted with.
+type ConflictError struct{ Conflicts []wire.Task }
 
 func (e *ConflictError) Error() string { return "version conflict" }
 
@@ -40,31 +41,22 @@ var ErrUserDeleted = errors.New("user deleted")
 // lives in the meta bucket), so it is deliberately not a field here.
 type userBlob struct {
 	StateVersion uint64               `json:"state_version"`
-	Tasks        map[string]task.Task `json:"tasks"`
+	Tasks        map[string]wire.Task `json:"tasks"`
 }
 
+// Store holds one user's tasks. It never reads a payload.
 type Store struct {
-	mu     sync.RWMutex
-	state  State
-	parent map[string]string // childID -> parentID; absent => root
-	db     *bolt.DB
-	id     UserID
-	now    func() int64
-	newID  func() string
+	mu    sync.RWMutex
+	state State
+	db    *bolt.DB
+	id    UserID
 }
-
-func defaultNewID() string { return ulid.Make().String() }
 
 // newStore loads one user's blob out of the shared bbolt file. It must never be
 // called from inside a bbolt transaction: load opens its own View, and bbolt
 // deadlocks on a nested transaction.
 func newStore(db *bolt.DB, id UserID) (*Store, error) {
-	st := &Store{
-		db:    db,
-		id:    id,
-		now:   func() int64 { return time.Now().Unix() },
-		newID: defaultNewID,
-	}
+	st := &Store{db: db, id: id}
 	if err := st.load(); err != nil {
 		return nil, err
 	}
@@ -77,19 +69,10 @@ func newStore(db *bolt.DB, id UserID) (*Store, error) {
 // memory". The result is exactly what newStore+load would produce on a fresh
 // {"state_version":0,"tasks":{}} blob.
 func newEmptyStore(db *bolt.DB, id UserID) *Store {
-	st := &Store{
-		db:    db,
-		id:    id,
-		now:   func() int64 { return time.Now().Unix() },
-		newID: defaultNewID,
-		state: State{
-			DataFormatVersion: CurrentDataFormatVersion,
-			StateVersion:      0,
-			Tasks:             map[string]task.Task{},
-		},
-	}
-	st.rebuildIndex()
-	return st
+	return &Store{db: db, id: id, state: State{
+		DataFormatVersion: CurrentDataFormatVersion,
+		Tasks:             map[string]wire.Task{},
+	}}
 }
 
 func (st *Store) load() error {
@@ -106,20 +89,14 @@ func (st *Store) load() error {
 		return err
 	}
 	if blob.Tasks == nil {
-		blob.Tasks = map[string]task.Task{}
+		blob.Tasks = map[string]wire.Task{}
 	}
 	st.state = State{
-		// Hardcoded rather than read back: OpenTenants already refused anything
-		// above the current version and there is no v0. If a v2 ever exists, this
-		// is the line that must learn to carry the file's actual value.
+		// Hardcoded rather than read back: OpenTenants refused every other version.
 		DataFormatVersion: CurrentDataFormatVersion,
 		StateVersion:      blob.StateVersion,
 		Tasks:             blob.Tasks,
 	}
-	if err := validateState(st.state); err != nil {
-		return err
-	}
-	st.rebuildIndex()
 	return nil
 }
 
@@ -140,169 +117,53 @@ func (st *Store) saveState(s State) error {
 	})
 }
 
-func (st *Store) rebuildIndex() {
-	idx := make(map[string]string)
-	for _, t := range st.state.Tasks {
-		for _, c := range t.Content.ChildIDs {
-			idx[c] = t.ID
-		}
-	}
-	st.parent = idx
-}
-
-// Snapshot returns a deep copy of the current state (safe to read/serialize).
+// Snapshot returns a copy of the current state, safe to read and serialize.
 func (st *Store) Snapshot() State {
 	st.mu.RLock()
 	defer st.mu.RUnlock()
 	return cloneState(st.state)
 }
 
-// cloneState deep-copies the task map and the per-task slices (ChildIDs, Tags).
-// The nullable *int64 fields (DueAt, ScheduledAt, CompletedAt) are copied by
-// pointer and thus aliased with the live state. This is safe ONLY because every
-// mutation replaces Content/Meta wholesale (never writes through these pointers);
-// do not introduce in-place mutation through a cloned pointer or it will corrupt
-// the live state.
+// cloneState copies the task map; a wire.Task holds no pointers, so that is a deep copy.
 func cloneState(s State) State {
-	ts := make(map[string]task.Task, len(s.Tasks))
-	for k, v := range s.Tasks {
-		// Clone into a non-nil base so empty slices stay non-nil and serialize as
-		// JSON `[]` (not `null`), matching the stored state and the schema contract.
-		v.Content.ChildIDs = append([]string{}, v.Content.ChildIDs...)
-		v.Content.Tags = append([]string{}, v.Content.Tags...)
-		ts[k] = v
-	}
-	return State{
-		DataFormatVersion: s.DataFormatVersion,
-		StateVersion:      s.StateVersion,
-		Tasks:             ts,
-	}
+	return State{DataFormatVersion: s.DataFormatVersion, StateVersion: s.StateVersion, Tasks: maps.Clone(s.Tasks)}
 }
 
-func validateContent(c task.Content) error {
-	if len(c.Title) == 0 || onlySpace(c.Title) {
-		return &ValidationError{"title must be non-empty"}
-	}
-	if !c.Status.Valid() {
-		return &ValidationError{"unknown status: " + string(c.Status)}
-	}
-	if !c.Priority.Valid() {
-		return &ValidationError{"unknown priority: " + string(c.Priority)}
-	}
-	return nil
-}
-
-func onlySpace(s string) bool {
-	for _, r := range s {
-		if r != ' ' && r != '\t' && r != '\n' && r != '\r' {
-			return false
-		}
-	}
-	return true
-}
-
-// applyCompletion sets/clears completed_at on a status transition (§2.6).
-func applyCompletion(m task.Meta, old, next task.Status, now int64) task.Meta {
-	if !old.Terminal() && next.Terminal() {
-		m.CompletedAt = &now
-	} else if old.Terminal() && !next.Terminal() {
-		m.CompletedAt = nil
-	}
-	return m
-}
-
-func clamp(v, lo, hi int) int {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
-}
-
-func insertAt(s []string, i int, v string) []string {
-	s = append(s, "")
-	copy(s[i+1:], s[i:])
-	s[i] = v
-	return s
-}
-
-func (st *Store) Add(req task.AddRequest) (task.Task, uint64, error) {
-	if err := validateContent(req.Content); err != nil {
-		return task.Task{}, 0, err
-	}
-	if len(req.Content.ChildIDs) > 0 {
-		return task.Task{}, 0, &ValidationError{"child_ids must be empty on add"}
+// Write applies req whole or not at all, bumping state_version once. It returns the
+// created and then the updated tasks, as stored, in request order. The checks run in the
+// order of the spec: 400 (checkRequest), then 404, then 409 with every offender.
+func (st *Store) Write(req wire.WriteRequest) ([]wire.Task, uint64, error) {
+	if err := checkRequest(req); err != nil {
+		return nil, 0, err
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	stored := st.state.Tasks
 
-	now := st.now()
-	c := req.Content
-	c.ChildIDs = []string{}
-	if c.Tags == nil {
-		c.Tags = []string{}
-	}
-	id := st.newID()
-	t := task.Task{ID: id, Content: c, Meta: task.Meta{CreatedAt: now, UpdatedAt: now, Version: 1}}
-	t.Meta = applyCompletion(t.Meta, task.StatusTodo, c.Status, now)
-
-	cand := cloneState(st.state)
-	cand.Tasks[id] = t
-
-	if req.ParentID != nil {
-		p, ok := cand.Tasks[*req.ParentID]
-		if !ok {
-			return task.Task{}, 0, ErrNotFound
-		}
-		pos := len(p.Content.ChildIDs)
-		if req.Position != nil {
-			pos = clamp(*req.Position, 0, len(p.Content.ChildIDs))
-		}
-		p.Content.ChildIDs = insertAt(p.Content.ChildIDs, pos, id)
-		p.Meta.Version++
-		p.Meta.UpdatedAt = now
-		cand.Tasks[*req.ParentID] = p
-	}
-
-	if err := validateState(cand); err != nil {
-		return task.Task{}, 0, err
-	}
-	cand.StateVersion++
-	if err := st.saveState(cand); err != nil {
-		return task.Task{}, 0, err
-	}
-	st.state = cand
-	st.rebuildIndex()
-	return st.state.Tasks[id], st.state.StateVersion, nil
-}
-
-func (st *Store) Update(ops []task.UpdateOp) ([]task.Task, uint64, error) {
-	seen := map[string]struct{}{}
-	for _, op := range ops {
-		if err := validateContent(op.Content); err != nil {
-			return nil, 0, err
-		}
-		if _, dup := seen[op.ID]; dup {
-			return nil, 0, &ValidationError{"duplicate id in batch: " + op.ID}
-		}
-		seen[op.ID] = struct{}{}
-	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-
-	// existence
-	for _, op := range ops {
-		if _, ok := st.state.Tasks[op.ID]; !ok {
+	for _, u := range req.Update {
+		if _, ok := stored[u.ID]; !ok {
 			return nil, 0, ErrNotFound
 		}
 	}
-	// conflicts (collect all, then reject)
-	var conflicts []task.Task
-	for _, op := range ops {
-		cur := st.state.Tasks[op.ID]
-		if cur.Meta.Version != op.ExpectedVersion {
+	for _, d := range req.Delete {
+		if _, ok := stored[d.ID]; !ok {
+			return nil, 0, ErrNotFound
+		}
+	}
+
+	var conflicts []wire.Task
+	for _, c := range req.Create {
+		if cur, ok := stored[c.ID]; ok {
+			conflicts = append(conflicts, cur)
+		}
+	}
+	for _, u := range req.Update {
+		if cur := stored[u.ID]; cur.Version != u.ExpectedVersion {
+			conflicts = append(conflicts, cur)
+		}
+	}
+	for _, d := range req.Delete {
+		if cur := stored[d.ID]; cur.Version != d.ExpectedVersion {
 			conflicts = append(conflicts, cur)
 		}
 	}
@@ -310,74 +171,66 @@ func (st *Store) Update(ops []task.UpdateOp) ([]task.Task, uint64, error) {
 		return nil, 0, &ConflictError{Conflicts: conflicts}
 	}
 
-	now := st.now()
 	cand := cloneState(st.state)
-	for _, op := range ops {
-		t := cand.Tasks[op.ID]
-		oldStatus := t.Content.Status
-		c := op.Content
-		if c.ChildIDs == nil {
-			c.ChildIDs = []string{}
-		}
-		if c.Tags == nil {
-			c.Tags = []string{}
-		}
-		t.Content = c
-		t.Meta = applyCompletion(t.Meta, oldStatus, c.Status, now)
-		t.Meta.Version++
-		t.Meta.UpdatedAt = now
-		cand.Tasks[op.ID] = t
+	out := make([]wire.Task, 0, len(req.Create)+len(req.Update))
+	for _, c := range req.Create {
+		t := wire.Task{ID: c.ID, Version: 1, Payload: c.Payload}
+		cand.Tasks[t.ID] = t
+		out = append(out, t)
 	}
-	if err := validateState(cand); err != nil {
-		return nil, 0, err
+	for _, u := range req.Update {
+		t := wire.Task{ID: u.ID, Version: stored[u.ID].Version + 1, Payload: u.Payload}
+		cand.Tasks[t.ID] = t
+		out = append(out, t)
+	}
+	for _, d := range req.Delete {
+		delete(cand.Tasks, d.ID)
 	}
 	cand.StateVersion++
 	if err := st.saveState(cand); err != nil {
 		return nil, 0, err
 	}
 	st.state = cand
-	st.rebuildIndex()
-	out := make([]task.Task, 0, len(ops))
-	for _, op := range ops {
-		out = append(out, st.state.Tasks[op.ID])
-	}
-	return out, st.state.StateVersion, nil
+	return out, cand.StateVersion, nil
 }
 
-func removeString(s []string, v string) []string {
-	out := s[:0]
-	for _, x := range s {
-		if x != v {
-			out = append(out, x)
+// checkRequest is every 400 that needs no stored task: nothing to do, an id twice in the
+// request, a create id that is not canonical, an empty payload.
+func checkRequest(req wire.WriteRequest) error {
+	if len(req.Create)+len(req.Update)+len(req.Delete) == 0 {
+		return &ValidationError{"empty request"}
+	}
+	seen := map[string]bool{}
+	once := func(id string) error {
+		if seen[id] {
+			return &ValidationError{fmt.Sprintf("id %q twice in one request", id)}
+		}
+		seen[id] = true
+		return nil
+	}
+	for _, c := range req.Create {
+		if err := once(c.ID); err != nil {
+			return err
+		}
+		if u, err := ulid.ParseStrict(c.ID); err != nil || u.String() != c.ID {
+			return &ValidationError{fmt.Sprintf("id %q is not canonical", c.ID)}
+		}
+		if c.Payload == "" {
+			return &ValidationError{fmt.Sprintf("empty payload for %q", c.ID)}
 		}
 	}
-	return out
-}
-
-func (st *Store) Delete(id string) (uint64, error) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if _, ok := st.state.Tasks[id]; !ok {
-		return 0, ErrNotFound
+	for _, u := range req.Update {
+		if err := once(u.ID); err != nil {
+			return err
+		}
+		if u.Payload == "" {
+			return &ValidationError{fmt.Sprintf("empty payload for %q", u.ID)}
+		}
 	}
-	now := st.now()
-	cand := cloneState(st.state)
-	if pid, ok := st.parent[id]; ok {
-		p := cand.Tasks[pid]
-		p.Content.ChildIDs = removeString(p.Content.ChildIDs, id)
-		p.Meta.Version++
-		p.Meta.UpdatedAt = now
-		cand.Tasks[pid] = p
+	for _, d := range req.Delete {
+		if err := once(d.ID); err != nil {
+			return err
+		}
 	}
-	delete(cand.Tasks, id) // its former children become unreferenced roots
-	if err := validateState(cand); err != nil {
-		return 0, err
-	}
-	cand.StateVersion++
-	if err := st.saveState(cand); err != nil {
-		return 0, err
-	}
-	st.state = cand
-	st.rebuildIndex()
-	return st.state.StateVersion, nil
+	return nil
 }

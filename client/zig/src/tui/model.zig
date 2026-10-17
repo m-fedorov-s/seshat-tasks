@@ -12,6 +12,7 @@ const view = @import("../core/view.zig");
 const filterspec = @import("../core/filterspec.zig");
 const display = @import("../core/display.zig");
 const edit = @import("../core/edit.zig");
+const rules = @import("../core/rules.zig");
 const ledger = @import("ledger.zig");
 const editors = @import("editors.zig");
 
@@ -84,9 +85,12 @@ pub const Command = union(enum) {
     none,
     fetch,
     quit,
-    commit: struct { id: []const u8, expected_version: u64, content: Content },
+    // The edited task, stamped (`rules.edited`); its `meta.version` is the expected version.
+    commit: Task,
+    // The shell gives the new task its id and stamps it: the random bytes are the shell's.
     create: Content,
-    delete: []const u8,
+    // `rules.planDelete`'s request.
+    delete: rules.Write,
     open_editor: struct { id: []const u8, initial: []const u8 },
 };
 
@@ -98,6 +102,8 @@ pub const Event = union(enum) {
     create_ok: Task,
     delete_ok,
     conflict: []const Task,
+    // A write named a task that is gone.
+    not_found,
     request_failed: []const u8,
     editor_returned: ?[]const u8,
 };
@@ -573,6 +579,14 @@ fn sharedEvent(m: *Model, ev: Event) !Command {
                 try m.setStatus("that task changed on the server", .{});
             }
         },
+        // Something the write was planned against is gone, and only a refetch can say
+        // what: ask for one. An editor a commit carried goes with its task.
+        .not_found => {
+            m.clearInFlight();
+            m.in_flight = .refresh;
+            try m.setStatus("that task changed on the server", .{});
+            return .fetch;
+        },
         .request_failed => |msg| {
             switch (m.in_flight) {
                 // Hand the editor back so the typed text survives the round trip.
@@ -890,11 +904,7 @@ fn cycleStatus(m: *Model) !Command {
     // `.external` holding null owns nothing, so no teardown path can leak or
     // double-free it. `restoreEditor` knows not to reopen an editor on it.
     m.in_flight = .{ .commit = .{ .id = id, .field = .status, .editor = .{ .external = null } } };
-    return .{ .commit = .{
-        .id = id,
-        .expected_version = target.meta.version,
-        .content = content,
-    } };
+    return .{ .commit = rules.edited(target, content, m.now) };
 }
 
 const Prompt = enum { add, filter };
@@ -954,14 +964,23 @@ fn confirmDeleteMode(m: *Model, id: []const u8, ev: Event) !Command {
         .char => |c| switch (c) {
             'y' => {
                 if (try refuseIfBusy(m)) return .none;
+                const target = taskById(m, id) orelse {
+                    m.clearMode();
+                    try m.setStatus("that task no longer exists", .{});
+                    return .none;
+                };
                 // Read NOW, not when the prompt opened.
                 const n = promoteCount(m, id);
                 try m.setStatus("deleting — {d} subtasks promoted to top level", .{n});
                 m.clearMode();
+                // Planned against what the user sees: a delete carries every version it
+                // read, so a task edited since conflicts. The plan lives in the live arena,
+                // which the shell copies out of before the next event.
+                const plan = try rules.planDelete(m.live.allocator(), m.tasks, target, m.now);
                 // `id` is interned and the id arena is never reset, so it stays
-                // valid for the whole round trip and for the Command below.
+                // valid for the whole round trip.
                 m.in_flight = .{ .delete = .{ .id = id } };
-                return .{ .delete = id };
+                return .{ .delete = plan };
             },
             'n' => try cancelConfirm(m),
             else => {},
@@ -1388,11 +1407,7 @@ fn finishCommit(m: *Model, e: *Editing, patch: *edit.Patch, target: Task) !Comma
     m.mode = .{ .field = f };
     m.in_flight = .{ .commit = .{ .id = id, .field = f, .editor = moved } };
 
-    return .{ .commit = .{
-        .id = id,
-        .expected_version = target.meta.version,
-        .content = content,
-    } };
+    return .{ .commit = rules.edited(target, content, m.now) };
 }
 
 // $EDITOR exited. `null` is a cancel — the user quit without saving, so nothing
@@ -2289,7 +2304,7 @@ test "committing a pick emits one Command.commit with exactly one field changed"
 
     try std.testing.expect(h.last == .commit);
     try std.testing.expectEqualStrings("a", h.last.commit.id);
-    try std.testing.expectEqual(@as(u64, 7), h.last.commit.expected_version);
+    try std.testing.expectEqual(@as(u64, 7), h.last.commit.meta.version);
     try std.testing.expectEqual(Priority.high, h.last.commit.content.priority);
     try std.testing.expectEqualStrings("a", h.last.commit.content.title); // untouched
     try std.testing.expectEqual(Status.todo, h.last.commit.content.status);
@@ -2648,7 +2663,7 @@ test "a conflict under a filter that then excludes the task reapplies to THAT ta
     try std.testing.expect(h.last == .commit);
     try std.testing.expectEqualStrings("AAA1", h.last.commit.id);
     try std.testing.expectEqualStrings("AAAZ", h.last.commit.content.title);
-    try std.testing.expectEqual(@as(u64, 9), h.last.commit.expected_version);
+    try std.testing.expectEqual(@as(u64, 9), h.last.commit.meta.version);
     // …and BBB2 is untouched: nothing was ever written optimistically.
     try std.testing.expectEqualStrings("BBB2", h.m.idx.by_id.get("BBB2").?.content.title);
 }
@@ -2690,7 +2705,7 @@ test "a conflict restores the editor onto its own task after the cursor moved aw
     try std.testing.expect(h.last == .commit);
     try std.testing.expectEqualStrings("AAA1", h.last.commit.id);
     try std.testing.expectEqualStrings("AAAZ", h.last.commit.content.title);
-    try std.testing.expectEqual(@as(u64, 9), h.last.commit.expected_version);
+    try std.testing.expectEqual(@as(u64, 9), h.last.commit.meta.version);
 }
 
 // FINAL REVIEW, finding 3 (IMPORTANT). `.field` survives its task being FILTERED
@@ -3207,6 +3222,57 @@ test "the promote count is recomputed at confirm time, not at prompt time" {
     try std.testing.expect(std.mem.indexOf(u8, h.m.status(), "2 subtasks") != null);
 }
 
+test "y sends the delete with every list that holds the task, at the versions on screen" {
+    const a = std.testing.allocator;
+    var parent = t("p", .none, .todo, null, &.{ "k", "other" });
+    parent.meta.version = 4;
+    var kid = t("k", .none, .todo, null, &.{});
+    kid.meta.version = 2;
+    var tasks = [_]Task{ parent, kid, t("other", .none, .todo, null, &.{}) };
+    var h: TestHarness = undefined;
+    try h.setup(a, &tasks);
+    defer h.deinit();
+    h.m.cursor_id = try h.m.internId("k");
+    try h.key(.{ .char = 'x' });
+    try h.key(.{ .char = 'y' });
+
+    const w = h.last.delete;
+    try std.testing.expectEqual(@as(usize, 1), w.delete.len);
+    try std.testing.expectEqualStrings("k", w.delete[0].id);
+    try std.testing.expectEqual(@as(u64, 2), w.delete[0].meta.version);
+    try std.testing.expectEqual(@as(usize, 1), w.update.len);
+    try std.testing.expectEqualStrings("p", w.update[0].id);
+    try std.testing.expectEqual(@as(u64, 4), w.update[0].meta.version);
+}
+
+test "a commit carries the task stamped with the clock" {
+    const a = std.testing.allocator;
+    var tasks = [_]Task{t("a", .none, .todo, null, &.{})};
+    var h: TestHarness = undefined;
+    try h.setup(a, &tasks);
+    defer h.deinit();
+    h.m.now = NOW + 60;
+    try h.key(.{ .char = ' ' });
+    try std.testing.expectEqual(Status.done, h.last.commit.content.status);
+    try std.testing.expectEqual(NOW + 60, h.last.commit.meta.updated_at);
+    try std.testing.expectEqual(@as(?i64, NOW + 60), h.last.commit.meta.completed_at);
+    try std.testing.expectEqual(NOW, h.last.commit.meta.created_at);
+}
+
+test "a write that meets a missing task refetches and says so" {
+    const a = std.testing.allocator;
+    var tasks = [_]Task{t("a", .none, .todo, null, &.{})};
+    var h: TestHarness = undefined;
+    try h.setup(a, &tasks);
+    defer h.deinit();
+    try h.key(.{ .char = 'x' });
+    try h.key(.{ .char = 'y' });
+    try h.send(.not_found);
+    try std.testing.expect(h.last == .fetch);
+    try std.testing.expect(h.m.in_flight == .refresh);
+    try std.testing.expectEqualStrings("that task changed on the server", h.m.status());
+}
+
 test "delete_ok forces a full refetch" {
     const a = std.testing.allocator;
     var tasks = [_]Task{t("a", .none, .todo, null, &.{})};
@@ -3461,7 +3527,7 @@ test "an open delete prompt keeps its id valid across shape-changing refreshes" 
 
     try h.key(.{ .char = 'y' });
     try std.testing.expect(h.last == .delete);
-    try std.testing.expectEqualStrings("keep", h.last.delete);
+    try std.testing.expectEqualStrings("keep", h.last.delete.delete[0].id);
     try std.testing.expectEqualStrings("keep", h.m.in_flight.delete.id);
 }
 
@@ -3706,5 +3772,5 @@ test "the delete confirm swallows every key that is not y, n or escape" {
     }
     try std.testing.expectEqualStrings("aaa", h.m.cursor_id.?); // never moved
     try h.key(.{ .char = 'y' });
-    try std.testing.expectEqualStrings("aaa", h.last.delete);
+    try std.testing.expectEqualStrings("aaa", h.last.delete.delete[0].id);
 }

@@ -1,7 +1,7 @@
 .PHONY: schema-test server-test dev-server dev-seed client-integration-test bot-test shell-test install docker-build docker-smoke
 
 server-test:
-	go test -race ./server/... ./internal/...
+	go test -race ./server/... ./internal/... ./test/seed/...
 
 # Local dev: run the server, and seed it with a realistic dataset (see dev/README.md).
 dev-server:

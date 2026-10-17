@@ -79,22 +79,6 @@ type Task struct {
 	Unreadable bool `json:"-"`
 }
 
-// AddRequest is the body of POST /api/tasks/add.
-type AddRequest struct {
-	Content  Content `json:"content"`
-	ParentID *string `json:"parent_id"`
-	Position *int    `json:"position"`
-}
-
-// UpdateOp is one element of the "updates" array in POST /api/tasks/update.
-// Content replaces the task's content wholesale; ExpectedVersion is the
-// optimistic-concurrency guard checked against meta.version.
-type UpdateOp struct {
-	ID              string  `json:"id"`
-	Content         Content `json:"content"`
-	ExpectedVersion uint64  `json:"expected_version"`
-}
-
 // payload is what a task's payload holds: Content's fields and the three timestamps, flat.
 type payload struct {
 	Content

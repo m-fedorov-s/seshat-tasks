@@ -4,4 +4,4 @@ admin_token: devadmin-devadmin-devadmin-devadmin
 bind: 127.0.0.1
 port: 8799
 data_file: dev/seshat-dev.db
-rate_limit: 100     # the dev dataset is 19 adds; the default 10 r/s (burst 20) leaves one request to spare
+rate_limit: 100     # above the default 10 r/s, so no dev script waits on the limiter

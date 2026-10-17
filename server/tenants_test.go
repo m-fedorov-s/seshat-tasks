@@ -15,7 +15,7 @@ import (
 
 	bolt "go.etcd.io/bbolt"
 
-	"seshat/internal/task"
+	"seshat/internal/wire"
 )
 
 // openTestTenants opens a Tenants over a fresh temp file, registering a cleanup
@@ -236,6 +236,32 @@ func TestOpenRefusesShortDataKey(t *testing.T) {
 	}
 }
 
+func TestOpenRefusesAVersionOneFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "x.db")
+	tn, err := OpenTenants(path, defaultRateLimit)
+	if err != nil {
+		t.Fatalf("OpenTenants: %v", err)
+	}
+	if err := tn.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	db := reopenRaw(t, path)
+	if err := db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket([]byte(bucketMeta)).Put([]byte(keyFormatVersion), be64(1))
+	}); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+
+	_, err = OpenTenants(path, defaultRateLimit)
+	if err == nil || !strings.Contains(err.Error(), "export its tasks with the old server") {
+		t.Fatalf("OpenTenants: got err %v, want the version-1 refusal", err)
+	}
+}
+
 func TestOpenRefusesNewerFormatVersion(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "x.db")
 	tn, err := OpenTenants(path, defaultRateLimit)
@@ -439,8 +465,8 @@ func TestDeleteRemovesRecordAndData(t *testing.T) {
 	if !ok {
 		t.Fatal("Authenticate: not ok")
 	}
-	if _, _, err := tenant.store.Add(task.AddRequest{Content: validContent("x")}); err != nil {
-		t.Fatalf("Add: %v", err)
+	if _, _, err := tenant.store.Write(creates(tid(1))); err != nil {
+		t.Fatalf("Write: %v", err)
 	}
 
 	if err := tn.Delete(id); err != nil {
@@ -488,11 +514,11 @@ func TestDeleteLeavesOtherTenantsIntact(t *testing.T) {
 	if !ok {
 		t.Fatal("Authenticate B: not ok")
 	}
-	if _, _, err := a.store.Add(task.AddRequest{Content: validContent("a-task")}); err != nil {
-		t.Fatalf("A Add: %v", err)
+	if _, _, err := a.store.Write(creates(tid(1))); err != nil {
+		t.Fatalf("A Write: %v", err)
 	}
-	if _, _, err := b.store.Add(task.AddRequest{Content: validContent("b-task")}); err != nil {
-		t.Fatalf("B Add: %v", err)
+	if _, _, err := b.store.Write(creates(tid(2))); err != nil {
+		t.Fatalf("B Write: %v", err)
 	}
 
 	if err := tn.Delete(idA); err != nil {
@@ -502,7 +528,7 @@ func TestDeleteLeavesOtherTenantsIntact(t *testing.T) {
 	if _, ok := tn.Authenticate(tokB); !ok {
 		t.Fatal("B no longer authenticates after Delete(A)")
 	}
-	assertOnlyTask(t, b.store, "b-task")
+	assertOnlyTask(t, b.store, tid(2))
 	if err := tn.db.View(func(tx *bolt.Tx) error {
 		if tx.Bucket([]byte(bucketData)).Get(idB[:]) == nil {
 			t.Fatal("B's data blob was removed by Delete(A)")
@@ -555,15 +581,15 @@ func TestTwoUsersHaveIndependentBlobs(t *testing.T) {
 	a, _ := tn.Authenticate(tokA)
 	b, _ := tn.Authenticate(tokB)
 
-	if _, _, err := a.store.Add(task.AddRequest{Content: validContent("only-a")}); err != nil {
-		t.Fatalf("A Add: %v", err)
+	if _, _, err := a.store.Write(creates(tid(1))); err != nil {
+		t.Fatalf("A Write: %v", err)
 	}
 	snapB := b.store.Snapshot()
 	if len(snapB.Tasks) != 0 || snapB.StateVersion != 0 {
 		t.Fatalf("A's write leaked into B: %+v", snapB)
 	}
-	if _, _, err := b.store.Add(task.AddRequest{Content: validContent("only-b")}); err != nil {
-		t.Fatalf("B Add: %v", err)
+	if _, _, err := b.store.Write(creates(tid(2))); err != nil {
+		t.Fatalf("B Write: %v", err)
 	}
 	if got := a.store.Snapshot().StateVersion; got != 1 {
 		t.Fatalf("B's write leaked into A: A state_version = %d, want 1", got)
@@ -587,21 +613,16 @@ func TestTwoUsersHaveIndependentBlobs(t *testing.T) {
 	if !ok {
 		t.Fatal("B does not authenticate after reopen")
 	}
-	assertOnlyTask(t, a2.store, "only-a")
-	assertOnlyTask(t, b2.store, "only-b")
+	assertOnlyTask(t, a2.store, tid(1))
+	assertOnlyTask(t, b2.store, tid(2))
 }
 
-// assertOnlyTask fails unless st holds exactly one task, with the given title.
-func assertOnlyTask(t *testing.T, st *Store, title string) {
+// assertOnlyTask fails unless st holds exactly one task, with the given id.
+func assertOnlyTask(t *testing.T, st *Store, id string) {
 	t.Helper()
 	snap := st.Snapshot()
-	if len(snap.Tasks) != 1 {
-		t.Fatalf("want exactly 1 task, got %d", len(snap.Tasks))
-	}
-	for _, tk := range snap.Tasks {
-		if tk.Content.Title != title {
-			t.Fatalf("task title = %q, want %q", tk.Content.Title, title)
-		}
+	if _, ok := snap.Tasks[id]; len(snap.Tasks) != 1 || !ok {
+		t.Fatalf("want exactly task %s, got %+v", id, snap.Tasks)
 	}
 }
 
@@ -616,22 +637,14 @@ func TestPersistenceRoundTrip(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 	st := tn.byID[id].store
-	var n int
-	st.now = func() int64 { return 1000 }
-	st.newID = func() string { n++; return "id" + string(rune('0'+n)) }
-
-	parent, _, err := st.Add(task.AddRequest{Content: validContent("p")})
-	if err != nil {
-		t.Fatalf("Add parent: %v", err)
+	if _, _, err := st.Write(creates(tid(1), tid(2), tid(3))); err != nil {
+		t.Fatalf("Write: %v", err)
 	}
-	if _, _, err := st.Add(task.AddRequest{Content: validContent("c"), ParentID: &parent.ID}); err != nil {
-		t.Fatalf("Add child: %v", err)
-	}
-	done := validContent("p")
-	done.Status = task.StatusDone
-	done.ChildIDs = st.Snapshot().Tasks[parent.ID].Content.ChildIDs
-	if _, _, err := st.Update([]task.UpdateOp{{ID: parent.ID, ExpectedVersion: 2, Content: done}}); err != nil {
-		t.Fatalf("Update: %v", err)
+	if _, _, err := st.Write(wire.WriteRequest{
+		Update: []wire.Update{{ID: tid(1), ExpectedVersion: 1, Payload: "edited"}},
+		Delete: []wire.Delete{{ID: tid(3), ExpectedVersion: 1}},
+	}); err != nil {
+		t.Fatalf("Write: %v", err)
 	}
 	want := st.Snapshot()
 	if err := tn.Close(); err != nil {
@@ -900,7 +913,7 @@ func TestDeleteRacingWritesNeverPanics(t *testing.T) {
 				close(started) // Delete only after a real Add has committed
 			}
 			// ErrUserDeleted is expected once Delete lands; a panic is not.
-			tenant.store.Add(task.AddRequest{Content: validContent("x")})
+			tenant.store.Write(creates(tid(byte(i))))
 		}
 	}()
 
@@ -946,9 +959,8 @@ func TestCreateYieldsAUsableEmptyStoreThatSurvivesReopen(t *testing.T) {
 	}
 
 	// Direct equivalence against newStore reading the SAME just-written blob: Snapshot
-	// and cloneState self-heal a nil Tasks map, and parent is only ever read by Delete,
-	// so the assertions above cannot catch newEmptyStore skipping rebuildIndex() or
-	// leaving a field nil. Compare the unexported state directly (package main).
+	// self-heals nothing, but compare the unexported state directly (package main) so a
+	// field newEmptyStore leaves unset cannot hide.
 	ref, err := newStore(tn.db, id)
 	if err != nil {
 		t.Fatalf("newStore on the same blob: %v", err)
@@ -956,19 +968,9 @@ func TestCreateYieldsAUsableEmptyStoreThatSurvivesReopen(t *testing.T) {
 	if !reflect.DeepEqual(tenant.store.state, ref.state) {
 		t.Fatalf("store.state = %+v, want %+v (from newStore on the same blob)", tenant.store.state, ref.state)
 	}
-	if !reflect.DeepEqual(tenant.store.parent, ref.parent) {
-		t.Fatalf("store.parent = %+v, want %+v (from newStore on the same blob)", tenant.store.parent, ref.parent)
-	}
-	if tenant.store.parent == nil || ref.parent == nil {
-		t.Fatal("parent must be a non-nil empty map on both stores")
-	}
-	if tenant.store.now == nil || tenant.store.newID == nil {
-		t.Fatal("store.now and store.newID must be non-nil")
-	}
 
-	added, _, err := tenant.store.Add(task.AddRequest{Content: validContent("x")})
-	if err != nil {
-		t.Fatalf("Add on the fresh store: %v", err)
+	if _, _, err := tenant.store.Write(creates(tid(1))); err != nil {
+		t.Fatalf("Write on the fresh store: %v", err)
 	}
 
 	if err := tn.Close(); err != nil {
@@ -988,8 +990,7 @@ func TestCreateYieldsAUsableEmptyStoreThatSurvivesReopen(t *testing.T) {
 	if len(got.Tasks) != 1 {
 		t.Fatalf("reopened store has %d tasks, want 1: %+v", len(got.Tasks), got.Tasks)
 	}
-	reloaded, ok := got.Tasks[added.ID]
-	if !ok || reloaded.Content.Title != "x" {
-		t.Fatalf("reopened store does not have task %q titled \"x\": %+v", added.ID, got.Tasks)
+	if reloaded := got.Tasks[tid(1)]; reloaded.Payload != "payload of "+tid(1) {
+		t.Fatalf("reopened store does not have task %s: %+v", tid(1), got.Tasks)
 	}
 }

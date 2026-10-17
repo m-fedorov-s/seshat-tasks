@@ -18,9 +18,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# A data file big enough that the client's output cannot fit in the pipe buffer.
+# A task file big enough that the client's output cannot fit in the pipe buffer, in the shape
+# test/seed imports: the old server's GET /api/tasks/get body.
 awk 'BEGIN {
-  printf "{\n  \"data_format_version\": 1,\n  \"state_version\": 1,\n  \"tasks\": {\n"
+  printf "{\n  \"tasks\": [\n"
   for (i = 0; i < 2000; i++) {
     id = sprintf("01ABCDEFGHJKMNPQRSTV%06d", i)
     if (i > 0) printf ",\n"
@@ -30,15 +31,15 @@ awk 'BEGIN {
       # formatter offset seam: 22:00 UTC is late enough in the day that the +03:00
       # offset configured in client.json below rolls it to the next local date
       # (2026-08-03) — see the local-timezone assertion after the broken-pipe check.
-      printf "    \"%s\": {\"id\": \"%s\", \"content\": {\"title\": \"integration fixture task %d, deliberately long so the rendered output overflows the pipe buffer\", \"description\": \"\", \"status\": \"todo\", \"priority\": \"none\", \"child_ids\": [], \"tags\": [\"tzcheck\"], \"due_at\": 1785708000, \"scheduled_at\": null}, \"meta\": {\"created_at\": 1750000000, \"updated_at\": 1750000000, \"completed_at\": null, \"version\": 1}}", id, id, i
+      printf "    {\"id\": \"%s\", \"content\": {\"title\": \"integration fixture task %d, deliberately long so the rendered output overflows the pipe buffer\", \"description\": \"\", \"status\": \"todo\", \"priority\": \"none\", \"child_ids\": [], \"tags\": [\"tzcheck\"], \"due_at\": 1785708000, \"scheduled_at\": null}, \"meta\": {\"created_at\": 1750000000, \"updated_at\": 1750000000, \"completed_at\": null, \"version\": 1}}", id, i
     } else {
-      printf "    \"%s\": {\"id\": \"%s\", \"content\": {\"title\": \"integration fixture task %d, deliberately long so the rendered output overflows the pipe buffer\", \"description\": \"\", \"status\": \"todo\", \"priority\": \"none\", \"child_ids\": [], \"tags\": [], \"due_at\": null, \"scheduled_at\": null}, \"meta\": {\"created_at\": 1750000000, \"updated_at\": 1750000000, \"completed_at\": null, \"version\": 1}}", id, id, i
+      printf "    {\"id\": \"%s\", \"content\": {\"title\": \"integration fixture task %d, deliberately long so the rendered output overflows the pipe buffer\", \"description\": \"\", \"status\": \"todo\", \"priority\": \"none\", \"child_ids\": [], \"tags\": [], \"due_at\": null, \"scheduled_at\": null}, \"meta\": {\"created_at\": 1750000000, \"updated_at\": 1750000000, \"completed_at\": null, \"version\": 1}}", id, i
     }
   }
-  printf "\n  }\n}\n"
+  printf "\n  ]\n}\n"
 }' > "$tmp/fixture.json"
 
-# rate_limit raised so 2000 adds are never throttled (10 r/s would take 200 s).
+# rate_limit raised so the suite's requests are never throttled.
 cat > "$tmp/server.yaml" <<EOF
 admin_token: $admin
 bind: 127.0.0.1
@@ -338,3 +339,17 @@ set -e
 grep -q 'Bad arguments to `tui`' "$tmp/limit.err" \
   || { echo "FAIL: 'tui --limit 5' was not rejected as a bad argument:"; cat "$tmp/limit.err"; exit 1; }
 echo "PASS: tui rejects --limit"
+
+# --- E2E step 1: a write from the Zig client, checked at the server --------------------
+c() { SESHAT_CONFIG="$tmp/client.json" "$bin" "$@"; }
+c add "integration write check" --tags writecheck
+added=$(c show --json --filter tag:writecheck)
+id=$(printf '%s' "$added" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[[ $id =~ ^[0-7][0-9A-HJKMNP-TV-Z]{25}$ ]] || { echo "FAIL: add made the id '$id', not a canonical one: $added"; exit 1; }
+[[ $added == *'"version":1}'* ]] || { echo "FAIL: a new task is not at version 1: $added"; exit 1; }
+c done "$id"
+done_json=$(c show --json --filter tag:writecheck)
+[[ $done_json == *'"status":"done"'* && $done_json == *'"version":2}'* ]] \
+  || { echo "FAIL: done did not write version 2: $done_json"; exit 1; }
+[[ $done_json =~ \"completed_at\":[0-9]+ ]] || { echo "FAIL: done set no completed_at: $done_json"; exit 1; }
+echo "PASS: add writes a canonical id at version 1; done writes version 2 with completed_at"

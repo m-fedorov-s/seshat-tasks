@@ -81,7 +81,10 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   - **`add`/`update`** share one flag set (`edit.flag_specs`) and the flag→patch builder
     (`edit.patchFromArgs`): `runAdd`/`runUpdate` build an `edit.Patch`, apply it client-side
     (`edit.applyPatch` — `add` over a default `Content` seeded with the positional title; `update`
-    over the freshly-fetched task), `edit.validate` it, then add / optimistic-update via the server.
+    over the freshly-fetched task), `edit.validate` it, then write it: `add` under an id from
+    `rules.encodeId` over `io.random` bytes, `update` stamped by `rules.edited`. `done` is the
+    same update; `delete` sends `rules.planDelete`'s request. A 409 or a 404 prints the conflict
+    message.
     Flags: `--title/--description/--status/--priority/--due/--scheduled/--tags`, plus `--dry-run`
     (render the result **detailed**, no write) and `--verbose` (render the server-returned task
     **compact**). `--tags a,b,c` is a wholesale set (`--tags ""` clears). `update` needs ≥1 edit
@@ -208,17 +211,20 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   (16 random bytes the caller supplies → the 26-character ULID text), `created`/`edited` (the
   timestamp rules), `Write` + `planDelete`, `unreachableSet`, and `problems` (what `seshat
   check` reports).
-- `src/api/client.zig` — `Client`: fetch (plain GET) / add / update (batch) / delete over HTTP.
+- `src/api/client.zig` — `Client`: `fetchTasks` (plain GET) and `writeTasks` (one atomic write of
+  a `rules.Write`, its payloads encoded by `task.encodePayload`) over HTTP. Each payload is
+  decoded on its own (`task.fromWire`); the envelope is strict, so a task without an id, a
+  version or a payload fails the whole response with `error.BadEnvelope`.
   No cache (scope A) — every fetch hits the server. Written for a **long-lived caller**, not just
   the one-shot CLI:
-  - **Caller-provided allocation.** `fetchTasks`/`addTask`/`updateTasks`/`deleteTask` all take an
+  - **Caller-provided allocation.** `fetchTasks`/`writeTasks` both take an
     explicit `alloc` used for the connection, the URL, the response body and the parse. Tasks are
     parsed `.allocate = .alloc_always`, so they do **not** alias the response body (which *is*
     freed before returning — every transient allocation has a matching `alloc.free`). What differs
     is who reclaims: a TUI hands in a per-request arena and resets it; the CLI hands in the process
     arena, whose `free` is a no-op, so nothing is actually returned until exit. That asymmetry is
     why the non-aliasing invariant needs its own tests — under the CLI an aliased task string still
-    reads correctly forever. `parseGet`/`parseAdd`/`parseConflict`/`updateResultFrom` exist as
+    reads correctly forever. `parseTasks`/`parseConflict`/`writeResultFrom` exist as
     separate functions so each parse site can be tested against a body that has been freed; do not
     inline them. Nothing is allocated from `self.allocator` except the recorded error.
   - **Errors are data, not output.** A non-2xx response goes through `fail()`, which calls
@@ -229,13 +235,15 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
     the per-request arena. `<message>` is the server's own `{"error": "..."}` text, falling back to
     `defaultMessage(code)` (429/413/403/404, else generic). `main.zig` prints
     `server error (<code>): <message>` itself via `reportApiError`, so CLI output is unchanged.
-  - **409 is an outcome, not an error.** `updateTasks` returns
-    `UpdateResult = union(enum){ ok: []Task, conflict: []Task }`. The server's conflict body already
-    carries the fresh tasks (`{"conflicts": [Task, …]}` — `types.ConflictResponse`), and there is
-    **no single-task GET endpoint**, so parsing it is the only way to reconcile without a full
-    refetch. `parseConflict` yields an empty slice for an unparseable body (OOM still propagates).
-    The status→result decision lives in the pure `updateResultFrom` so the 409 branch is unit
-    testable — no CLI invocation can reach it (the CLI refetches immediately before every update).
+  - **409 and 404 are outcomes, not errors.** `writeTasks` returns
+    `WriteResult = union(enum){ ok: []Task, conflict: []Task, not_found }`. The server's conflict
+    body already carries the fresh tasks (`{"conflicts": [task, …]}` — `types.ConflictResponse`),
+    and there is **no single-task GET endpoint**, so parsing it is the only way to reconcile
+    without a full refetch. A 404 means something the request named is gone: the CLI prints its
+    conflict message, the TUI refetches. `parseConflict` yields an empty slice for an unparseable
+    body (OOM still propagates). The status→result decision lives in the pure `writeResultFrom`
+    so both branches are unit testable — no CLI invocation can reach them (the CLI refetches
+    immediately before every write).
   - **One chokepoint, and every request is deadlined.** `requestInner` is the only place in the
     whole client that constructs a `std.http.Client`; `request` wraps it in `deadlined`, which races
     it against `Io.sleep` inside an `Io.Select` and cancels the loser — the babysitter-task pattern
@@ -257,8 +265,8 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
     `test "every HTTP call site is deadlined"` is what keeps the chokepoint single. A
     `DeadlineExceeded` on a mutation is ambiguous — the request may have already reached and been
     applied by the server before the client gave up on it.
-- `src/api/types.zig` — API wire types (`GetResponse`, `AddRequest`, `UpdateOp`, `AddResponse`,
-  `UpdateResponse`, etc.).
+- `src/api/types.zig` — the wire of `schema/SCHEMA.md`: `WireTask` (`{id, version, payload}`),
+  `TasksResponse`, `ConflictResponse` and `WriteRequest`.
 - `src/tui/` — the interactive client (`seshat tui`). **Five files, split on one boundary:
   `ledger.zig`, `editors.zig` and `model.zig` never import vaxis and do no I/O; `render.zig` and
   `app.zig` own the terminal and make no product decisions.** That line is why a TUI is testable
