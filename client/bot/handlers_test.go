@@ -6,10 +6,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"seshat/internal/task"
+	"seshat/internal/wire"
 )
 
 // fakeSender records calls so handler behaviour can be asserted without Telegram.
@@ -213,20 +215,38 @@ func botWithServer(t *testing.T, h http.HandlerFunc) (*Bot, *fakeSender, func())
 	return b, f, srv.Close
 }
 
-func TestCaptureCreatesTodoTaskAndShowsCard(t *testing.T) {
-	var got task.AddRequest
-	b, f, done := botWithServer(t, func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/tasks/add":
-			json.NewDecoder(r.Body).Decode(&got)
-			json.NewEncoder(w).Encode(map[string]any{
-				"state_version": 1,
-				"task":          task.Task{ID: "NEW", Content: got.Content, Meta: task.Meta{Version: 1}},
-			})
-		default:
+// toWire is what a server holding tasks sends for them.
+func toWire(tasks []task.Task) []wire.Task {
+	out := make([]wire.Task, 0, len(tasks))
+	for _, t := range tasks {
+		out = append(out, wire.Task{ID: t.ID, Version: t.Meta.Version, Payload: task.EncodePayload(t)})
+	}
+	return out
+}
+
+// captureServer answers a write of exactly one create, echoing it at version 1, and
+// records the created task in *got.
+func captureServer(t *testing.T, got *task.Task) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/tasks/write" {
 			t.Errorf("unexpected path %s", r.URL.Path)
+			return
 		}
-	})
+		var req wire.WriteRequest
+		json.NewDecoder(r.Body).Decode(&req)
+		if len(req.Create) != 1 || len(req.Update)+len(req.Delete) != 0 {
+			t.Errorf("want one create, got %+v", req)
+			return
+		}
+		stored := wire.Task{ID: req.Create[0].ID, Version: 1, Payload: req.Create[0].Payload}
+		*got = task.FromWire(stored)
+		json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 1, Tasks: []wire.Task{stored}})
+	}
+}
+
+func TestCaptureCreatesTodoTaskAndShowsCard(t *testing.T) {
+	var got task.Task
+	b, f, done := botWithServer(t, captureServer(t, &got))
 	defer done()
 
 	if err := b.Capture(context.Background(), 42, "sekrit", "call the dentist\nask about the crown", ""); err != nil {
@@ -237,9 +257,6 @@ func TestCaptureCreatesTodoTaskAndShowsCard(t *testing.T) {
 	}
 	if got.Content.Status != task.StatusTodo || got.Content.Priority != task.PriorityNone {
 		t.Errorf("capture defaults wrong: status=%q priority=%q", got.Content.Status, got.Content.Priority)
-	}
-	if got.ParentID != nil {
-		t.Error("capture never sets a parent — hierarchy mutation is a v1 non-goal")
 	}
 	if len(f.sent) != 1 {
 		t.Fatalf("want one reply, got %d", len(f.sent))
@@ -276,12 +293,8 @@ func TestCaptureRejectsEmptyTitleWithoutCallingServer(t *testing.T) {
 }
 
 func TestCapturePrefixesANoteWhenGiven(t *testing.T) {
-	b, f, done := botWithServer(t, func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(map[string]any{
-			"state_version": 1,
-			"task":          task.Task{ID: "NEW", Content: task.Content{Title: "x"}, Meta: task.Meta{Version: 1}},
-		})
-	})
+	var got task.Task
+	b, f, done := botWithServer(t, captureServer(t, &got))
 	defer done()
 
 	note := "That edit prompt expired, so I added this as a new task instead."
@@ -315,7 +328,7 @@ func seedServer(t *testing.T, tasks []task.Task) http.HandlerFunc {
 			t.Errorf("unexpected path %s", r.URL.Path)
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]any{"state_version": 1, "tasks": tasks})
+		json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 1, Tasks: toWire(tasks)})
 	}
 }
 
@@ -428,49 +441,67 @@ func textOf(ms []sentMsg) string {
 	return strings.Join(out, " ")
 }
 
-// updateRecorder serves a GET and an UPDATE, optionally failing the first update
-// with a 409 to exercise the retry policy.
+// sentUpdate is one update of a write, as the fake server decoded it.
+type sentUpdate struct {
+	ID              string
+	ExpectedVersion uint64
+	Content         task.Content
+}
+
+// updateRecorder serves get and write over its tasks, optionally answering one write
+// with a 409 or a 404 to exercise the retry policy.
 type updateRecorder struct {
-	tasks       []task.Task
-	updates     [][]task.UpdateOp
-	conflictOn  int // 1-based update call to answer with 409; 0 = never
-	updateCalls int
-	deleted     string
+	tasks        []task.Task
+	updates      [][]sentUpdate // one entry per write call
+	conflictOn   int            // 1-based write call to answer with 409; 0 = never
+	notFoundOn   int            // 1-based write call to answer with 404; 0 = never
+	vanishOnRace string         // a task id removed from tasks when a 409 or 404 is answered
+	updateCalls  int            // write calls, deletes included
+	deleted      string
 }
 
 func (u *updateRecorder) handler(t *testing.T) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/tasks/get":
-			json.NewEncoder(w).Encode(map[string]any{"state_version": 1, "tasks": u.tasks})
-		case "/api/tasks/update":
-			var body struct {
-				Updates []task.UpdateOp `json:"updates"`
-			}
-			json.NewDecoder(r.Body).Decode(&body)
+			json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 1, Tasks: toWire(u.tasks)})
+		case "/api/tasks/write":
+			var req wire.WriteRequest
+			json.NewDecoder(r.Body).Decode(&req)
 			u.updateCalls++
-			u.updates = append(u.updates, body.Updates)
-			if u.conflictOn == u.updateCalls {
-				w.WriteHeader(http.StatusConflict)
-				w.Write([]byte(`{"conflicts":[{"id":"T"}]}`))
+			var written []task.Task
+			var sent []sentUpdate
+			for _, op := range req.Update {
+				tk := task.FromWire(wire.Task{ID: op.ID, Version: op.ExpectedVersion, Payload: op.Payload})
+				sent = append(sent, sentUpdate{ID: op.ID, ExpectedVersion: op.ExpectedVersion, Content: tk.Content})
+				tk.Meta.Version++
+				written = append(written, tk)
+			}
+			u.updates = append(u.updates, sent)
+			if u.updateCalls == u.conflictOn || u.updateCalls == u.notFoundOn {
+				u.tasks = slices.DeleteFunc(u.tasks, func(tk task.Task) bool { return tk.ID == u.vanishOnRace })
+				if u.updateCalls == u.conflictOn {
+					w.WriteHeader(http.StatusConflict)
+					w.Write([]byte(`{"conflicts":[]}`))
+				} else {
+					w.WriteHeader(http.StatusNotFound)
+					w.Write([]byte(`{"error":"not found"}`))
+				}
 				return
 			}
-			out := task.Task{ID: body.Updates[0].ID, Content: body.Updates[0].Content,
-				Meta: task.Meta{Version: body.Updates[0].ExpectedVersion + 1}}
-			// keep the fixture in step so a retry sees the new version
-			for i := range u.tasks {
-				if u.tasks[i].ID == out.ID {
-					u.tasks[i] = out
+			// keep the fixture in step so a retry sees the new versions
+			for _, tk := range written {
+				for i := range u.tasks {
+					if u.tasks[i].ID == tk.ID {
+						u.tasks[i] = tk
+					}
 				}
 			}
-			json.NewEncoder(w).Encode(map[string]any{"state_version": 2, "tasks": []task.Task{out}})
-		case "/api/tasks/delete":
-			var body struct {
-				ID string `json:"id"`
+			for _, d := range req.Delete {
+				u.deleted = d.ID
+				u.tasks = slices.DeleteFunc(u.tasks, func(tk task.Task) bool { return tk.ID == d.ID })
 			}
-			json.NewDecoder(r.Body).Decode(&body)
-			u.deleted = body.ID
-			json.NewEncoder(w).Encode(map[string]any{"state_version": 3, "deleted": body.ID})
+			json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 2, Tasks: toWire(written)})
 		default:
 			t.Errorf("unexpected path %s", r.URL.Path)
 		}
@@ -615,6 +646,118 @@ func TestDoDeleteRemovesAndReturnsToTheList(t *testing.T) {
 	}
 }
 
+func TestDoDeleteRewritesTheParentInTheSameRequest(t *testing.T) {
+	parent := mk("P", withChildren("T", "K"))
+	u := &updateRecorder{tasks: []task.Task{parent, targetTask(), mk("K")}}
+	b, _, done := botWithServer(t, u.handler(t))
+	defer done()
+
+	if err := b.DoDelete(context.Background(), 42, 55, "sekrit", Action{Kind: KindDoDelete, TaskID: "T"}); err != nil {
+		t.Fatal(err)
+	}
+	if u.updateCalls != 1 || u.deleted != "T" {
+		t.Fatalf("writes = %d, deleted %q", u.updateCalls, u.deleted)
+	}
+	if len(u.updates[0]) != 1 || u.updates[0][0].ID != "P" || !reflect.DeepEqual(u.updates[0][0].Content.ChildIDs, []string{"K"}) {
+		t.Errorf("the parent's update = %+v", u.updates[0])
+	}
+}
+
+func TestDoDeleteReplansOnceOnARace(t *testing.T) {
+	u := &updateRecorder{tasks: []task.Task{targetTask()}, notFoundOn: 1}
+	b, f, done := botWithServer(t, u.handler(t))
+	defer done()
+
+	if err := b.DoDelete(context.Background(), 42, 55, "sekrit", Action{Kind: KindDoDelete, TaskID: "T"}); err != nil {
+		t.Fatal(err)
+	}
+	if u.updateCalls != 2 || u.deleted != "T" || strings.Contains(textOf(f.edited), "no longer exists") {
+		t.Errorf("writes = %d, deleted %q, edits %q", u.updateCalls, u.deleted, textOf(f.edited))
+	}
+}
+
+func TestDoDeleteSaysGoneOnlyWhenTheTaskIsGone(t *testing.T) {
+	u := &updateRecorder{tasks: []task.Task{targetTask()}, conflictOn: 1, vanishOnRace: "T"}
+	b, f, done := botWithServer(t, u.handler(t))
+	defer done()
+
+	if err := b.DoDelete(context.Background(), 42, 55, "sekrit", Action{Kind: KindDoDelete, TaskID: "T"}); err != nil {
+		t.Fatal(err)
+	}
+	if u.updateCalls != 1 || !strings.Contains(textOf(f.edited), "no longer exists") {
+		t.Errorf("writes = %d, edits %q", u.updateCalls, textOf(f.edited))
+	}
+}
+
+func TestSetFieldRetriesOnceOnNotFound(t *testing.T) {
+	u := &updateRecorder{tasks: []task.Task{targetTask()}, notFoundOn: 1}
+	b, f, done := botWithServer(t, u.handler(t))
+	defer done()
+
+	a := Action{Kind: KindSetPriority, TaskID: "T", Arg: "high"}
+	if err := b.SetField(context.Background(), 42, 55, "sekrit", a); err != nil {
+		t.Fatal(err)
+	}
+	if u.updateCalls != 2 || !strings.Contains(textOf(f.edited), cardMarker) {
+		t.Errorf("a 404 must be refetched and retried once: %d writes, edits %q", u.updateCalls, textOf(f.edited))
+	}
+}
+
+func TestSetFieldRefusesABlankTitleBeforeAnyRequest(t *testing.T) {
+	blank := targetTask()
+	blank.Content.Title = " \t"
+	u := &updateRecorder{tasks: []task.Task{blank}}
+	b, f, done := botWithServer(t, u.handler(t))
+	defer done()
+
+	a := Action{Kind: KindSetPriority, TaskID: "T", Arg: "high"}
+	if err := b.SetField(context.Background(), 42, 55, "sekrit", a); err != nil {
+		t.Fatal(err)
+	}
+	if u.updateCalls != 0 || !strings.Contains(textOf(f.sent), "title") {
+		t.Errorf("a blank title must be refused client-side: %d writes, sent %q", u.updateCalls, textOf(f.sent))
+	}
+}
+
+// unreadableServer serves one task whose payload does not decode and refuses every write.
+func unreadableServer(t *testing.T) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/tasks/get" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+			return
+		}
+		json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 1, Tasks: []wire.Task{
+			{ID: "U", Version: 1, Payload: "not json"},
+			toWire([]task.Task{mk("ok")})[0],
+		}})
+	}
+}
+
+func TestAnUnreadablePayloadIsListedNotFatal(t *testing.T) {
+	b, f, done := botWithServer(t, unreadableServer(t))
+	defer done()
+
+	if err := b.ShowList(context.Background(), 42, 0, "sekrit", "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if body := textOf(f.sent); !strings.Contains(body, "(unreadable)") || !strings.Contains(body, "ok") {
+		t.Errorf("list = %q", body)
+	}
+}
+
+func TestAnUnreadableTaskRefusesEdits(t *testing.T) {
+	b, f, done := botWithServer(t, unreadableServer(t))
+	defer done()
+
+	a := Action{Kind: KindSetPriority, TaskID: "U", Arg: "high"}
+	if err := b.SetField(context.Background(), 42, 55, "sekrit", a); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(textOf(f.sent), "only be deleted") {
+		t.Errorf("sent %q", textOf(f.sent))
+	}
+}
+
 func TestSetFieldReportsAVanishedTask(t *testing.T) {
 	u := &updateRecorder{tasks: []task.Task{mk("OTHER")}}
 	b, f, done := botWithServer(t, u.handler(t))
@@ -710,16 +853,8 @@ func TestHandleReplyDoesNotRetryOnConflict(t *testing.T) {
 }
 
 func TestHandleReplyOnExpiredPromptCapturesInstead(t *testing.T) {
-	var added task.AddRequest
-	b, f, done := botWithServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/tasks/add" {
-			json.NewDecoder(r.Body).Decode(&added)
-			json.NewEncoder(w).Encode(map[string]any{"state_version": 1,
-				"task": task.Task{ID: "NEW", Content: added.Content, Meta: task.Meta{Version: 1}}})
-			return
-		}
-		t.Errorf("unexpected path %s", r.URL.Path)
-	})
+	var added task.Task
+	b, f, done := botWithServer(t, captureServer(t, &added))
 	defer done()
 
 	// No prompt registered for 12345.
@@ -1058,16 +1193,8 @@ func TestReplyToBotMessageWithNoLivePromptRoutesToCaptureWithNote(t *testing.T) 
 		t.Fatal("a reply targeting the bot's own message must route to HandleReply")
 	}
 
-	var added task.AddRequest
-	b, f, done := botWithServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/tasks/add" {
-			json.NewDecoder(r.Body).Decode(&added)
-			json.NewEncoder(w).Encode(map[string]any{"state_version": 1,
-				"task": task.Task{ID: "NEW", Content: added.Content, Meta: task.Meta{Version: 1}}})
-			return
-		}
-		t.Errorf("unexpected path %s", r.URL.Path)
-	})
+	var added task.Task
+	b, f, done := botWithServer(t, captureServer(t, &added))
 	defer done()
 
 	// No prompt record for this message id — never one (a reply to a card) or

@@ -322,6 +322,26 @@ func TestCardKeyboardHasBackOnlyWhenThereIsAList(t *testing.T) {
 	}
 }
 
+func TestAnUnreadableCardOffersOnlyDelete(t *testing.T) {
+	tk := cardTask()
+	tk.Unreadable = true
+	kb, kinds := lastRowKinds(CardKeyboard(tk, Origin{HasList: true}))
+	if len(kb) != 1 || !kinds[KindConfirmDelete] || !kinds[KindBack] || len(kinds) != 2 {
+		t.Fatalf("keyboard = %+v", kb)
+	}
+	if text := CardText(tk, BuildIndex([]task.Task{tk}), 0, 0); !strings.Contains(text, "(unreadable)") || strings.Contains(text, "priority") {
+		t.Errorf("card = %q", text)
+	}
+}
+
+func TestBlankTitlesShowAPlaceholder(t *testing.T) {
+	tk := mk("a")
+	tk.Content.Title = " "
+	if got := titleOf(tk); got != "(untitled)" {
+		t.Errorf("titleOf = %q", got)
+	}
+}
+
 func lastRowKinds(kb [][]Button) ([][]Button, map[ActionKind]bool) {
 	kinds := map[ActionKind]bool{}
 	for _, row := range kb {

@@ -69,7 +69,9 @@ WantedBy=multi-user.target
 
 - Any message becomes a task. First line is the title; anything after the first
   newline is the description.
-- `/list` — open tasks, five roots per page.
+- `/list` — open tasks, five roots per page. A task that no root reaches (one
+  on a cycle) is listed at the top level too, and a task whose data cannot be
+  read shows as `(unreadable)`: its card offers only Delete.
 - `/find <text>` — substring search over open task titles.
 
 Edits are per-field through the card's inline keyboard. Buttons are held in
