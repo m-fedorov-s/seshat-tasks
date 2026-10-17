@@ -1,6 +1,6 @@
 # seshat fish completions. Hand-written from main.zig's flag tables; nothing here forks at file
 # scope (a completion file that blocks hangs the shell).
-set -l cmds show tui add update delete done completions init help
+set -l cmds show tui add update delete done check completions init help
 set -l seen __fish_seen_subcommand_from
 
 complete -c seshat -f
@@ -11,6 +11,7 @@ complete -c seshat -n "not $seen $cmds" -a add    -d "Add a top-level task"
 complete -c seshat -n "not $seen $cmds" -a update -d "Edit a task"
 complete -c seshat -n "not $seen $cmds" -a delete -d "Delete a task"
 complete -c seshat -n "not $seen $cmds" -a done   -d "Mark a task done"
+complete -c seshat -n "not $seen $cmds" -a check  -d "Report broken tasks and structure"
 complete -c seshat -n "not $seen $cmds" -a help   -d "Print usage"
 complete -c seshat -n "not $seen $cmds" -a completions -d "Print shell completions"
 complete -c seshat -n "not $seen $cmds" -a init   -d "Print the fish prompt-hook file"

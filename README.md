@@ -176,6 +176,7 @@ seshat add "Write the docs" --priority high --due 2026-08-14 --tags work,writing
 seshat update a1b2 --status in_progress --dry-run
 seshat done a1b2
 seshat delete a1b2
+seshat check                         # report broken tasks and structure
 
 seshat completions fish > ~/.config/fish/completions/seshat.fish
 seshat init fish > ~/.config/fish/conf.d/seshat.fish
@@ -184,6 +185,11 @@ seshat init fish > ~/.config/fish/conf.d/seshat.fish
 Every command that takes an id accepts a **tail** of it, or the `#handle` shown in the output —
 whatever is unambiguous. Filters match **subtrees**: `--filter tag:ops` keeps a root whose child
 is tagged `ops`, rather than erasing it.
+
+`seshat check` prints one line per problem — a child id that names no task, an id twice in one
+list, a task in two lists, a task no root reaches, a task whose data cannot be read (with its
+raw text), a blank title — exits 1 if it printed any, and changes nothing. Deleting tasks is
+the only way to undo a broken structure.
 
 `seshat --version` reports a build-time `git describe`. Piping into something that closes early
 (`seshat show | head`) exits 0, as Unix expects.

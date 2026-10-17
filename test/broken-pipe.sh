@@ -353,3 +353,69 @@ done_json=$(c show --json --filter tag:writecheck)
   || { echo "FAIL: done did not write version 2: $done_json"; exit 1; }
 [[ $done_json =~ \"completed_at\":[0-9]+ ]] || { echo "FAIL: done set no completed_at: $done_json"; exit 1; }
 echo "PASS: add writes a canonical id at version 1; done writes version 2 with completed_at"
+
+# --- seshat check, on a clean forest and on a broken one -------------------------------
+set +e
+check_out=$(c check); code=$?
+set -e
+[ "$code" -eq 0 ] && [ -z "$check_out" ] || { echo "FAIL: check on the clean user exited $code: $check_out"; exit 1; }
+echo "PASS: check exits 0 and prints nothing on the imported fixture"
+
+# A second user whose forest no server would have let through: test/seed validates nothing.
+resp=$(curl -fsS -X POST -H "Authorization: $admin" "http://127.0.0.1:$port/api/admin/users/add") \
+  || { echo "FAIL: users/add for the broken user"; exit 1; }
+token2=$(printf '%s' "$resp" | sed -n 's/.*"token":"\([0-9a-f]\{64\}\)".*/\1/p')
+printf '{"url": "http://127.0.0.1:%s", "secret": "%s"}\n' "$port" "$token2" > "$tmp/broken.json"
+b() { SESHAT_CONFIG="$tmp/broken.json" "$bin" "$@"; }
+cat > "$tmp/broken-fixture.json" <<'EOF'
+{"tasks": [
+  {"id": "p", "content": {"title": "broken parent", "status": "todo", "priority": "none", "child_ids": ["c1", "c2"]}, "meta": {}},
+  {"id": "c1", "content": {"title": "child one", "status": "todo", "priority": "none", "child_ids": []}, "meta": {}},
+  {"id": "c2", "content": {"title": "child two", "status": "todo", "priority": "none", "child_ids": []}, "meta": {}},
+  {"id": "a", "content": {"title": "cycle a", "status": "todo", "priority": "none", "child_ids": ["b"]}, "meta": {}},
+  {"id": "b", "content": {"title": "cycle b", "status": "todo", "priority": "none", "child_ids": ["a"]}, "meta": {}},
+  {"id": "h", "content": {"title": "dangling holder", "status": "todo", "priority": "none", "child_ids": ["MISSINGTASK"]}, "meta": {}},
+  {"id": "s1", "content": {"title": "first holder", "status": "todo", "priority": "none", "child_ids": ["s"]}, "meta": {}},
+  {"id": "s2", "content": {"title": "second holder", "status": "todo", "priority": "none", "child_ids": ["s"]}, "meta": {}},
+  {"id": "s", "content": {"title": "shared task", "status": "todo", "priority": "none", "child_ids": []}, "meta": {}}
+]}
+EOF
+"$tmp/seshat-seed" -url "http://127.0.0.1:$port" -token "$token2" "$tmp/broken-fixture.json" 2>/dev/null \
+  || { echo "FAIL: seeding the broken forest"; cat "$tmp/server.log"; exit 1; }
+curl -fsS -H "Authorization: $token2" -d '{"create":[{"id":"7ZZZZZZZZZZZZZZZZZZZZZZZZZ","payload":"not json"}]}' \
+  "http://127.0.0.1:$port/api/tasks/write" >/dev/null || { echo "FAIL: writing an unreadable payload"; exit 1; }
+
+shown=$(b show)
+for want in "broken parent" "child one" "child two" "cycle a" "cycle b" "dangling holder" \
+  "first holder" "second holder" "shared task" "(unreadable)"; do
+  [[ $shown == *"$want"* ]] || { echo "FAIL: show lacks '$want':"; echo "$shown"; exit 1; }
+done
+echo "PASS: show lists every task of a broken forest, an unreadable one as a placeholder"
+
+set +e
+check_out=$(b check); code=$?
+set -e
+[ "$code" -eq 1 ] || { echo "FAIL: check on a broken forest exited $code"; exit 1; }
+for want in '^dangling #[0-9a-z]* dangling holder -> #[0-9a-z]*$' '^multi_parent #[0-9a-z]* shared task$' \
+  '^unreachable #[0-9a-z]* cycle a$' '^unreachable #[0-9a-z]* cycle b$' '^unreadable #[0-9a-z]* not json$'; do
+  grep -q "$want" <<<"$check_out" || { echo "FAIL: check printed no line matching $want:"; echo "$check_out"; exit 1; }
+done
+[ "$(wc -l <<<"$check_out")" -eq 5 ] || { echo "FAIL: check printed more than the five problems:"; echo "$check_out"; exit 1; }
+echo "PASS: check exits 1 naming the dangling id, the task in two lists, the cycle and the unreadable task"
+
+json=$(b show --json --flat)
+idof() { printf '%s' "$json" | grep -o "\"id\":\"[0-9A-Z]*\",\"content\":{\"title\":\"$1\"" | sed 's/"id":"\([0-9A-Z]*\)".*/\1/'; }
+c1=$(idof "child one"); c2=$(idof "child two")
+[ -n "$c1" ] && [ -n "$c2" ] || { echo "FAIL: found no ids for the children in: $json"; exit 1; }
+b delete "$c1"
+parent=$(b show --json --flat | grep -o '"title":"broken parent"[^]]*]')
+[ "$parent" = "\"title\":\"broken parent\",\"description\":\"\",\"status\":\"todo\",\"priority\":\"none\",\"child_ids\":[\"$c2\"]" ] \
+  || { echo "FAIL: deleting a child left its parent as: $parent"; exit 1; }
+echo "PASS: deleting a child removes it from its parent's list"
+
+b delete '#zzzzzz'
+set +e
+check_out=$(b check)
+set -e
+[[ $check_out != *unreadable* ]] || { echo "FAIL: the unreadable task survived its delete: $check_out"; exit 1; }
+echo "PASS: an unreadable task is deleted by its handle"

@@ -6,6 +6,7 @@ const task = @import("core/task.zig");
 const rules = @import("core/rules.zig");
 const formatter = @import("formatter.zig");
 const view = @import("core/view.zig");
+const display = @import("core/display.zig");
 const argparse = @import("core/args.zig");
 const edit = @import("core/edit.zig");
 const filterspec = @import("core/filterspec.zig");
@@ -135,6 +136,8 @@ fn run(init: std.process.Init) !void {
         try markDone(allocator, &client, args[2], nowSeconds(init.io));
     } else if (std.mem.eql(u8, cmd, "update")) {
         try runUpdate(allocator, init, &client, &out.interface, args[2..]);
+    } else if (std.mem.eql(u8, cmd, "check")) {
+        try runCheck(allocator, &client, &out.interface, args[2..]);
     } else if (std.mem.eql(u8, cmd, "help")) {
         return usage();
     } else {
@@ -468,6 +471,40 @@ fn write(allocator: std.mem.Allocator, client: *Client, w: rules.Write) ![]task.
     }
 }
 
+// `check`: one line per problem of schema/SCHEMA.md's Forest table, and exit 1 if there
+// was any. It changes nothing.
+fn runCheck(allocator: std.mem.Allocator, client: *Client, out: *std.Io.Writer, argv: []const []const u8) !void {
+    if (argv.len != 0) {
+        std.debug.print("Usage: seshat check\n", .{});
+        return error.Reported;
+    }
+    const tasks = client.fetchTasks(allocator) catch |err| return reportApiError(client, err);
+    var idx = try view.Index.build(allocator, tasks);
+    defer idx.deinit();
+    var ids = std.ArrayList([]const u8).empty;
+    defer ids.deinit(allocator);
+    for (tasks) |t| try ids.append(allocator, t.id);
+    const handle_len = try view.minUniqueSuffixLen(allocator, ids.items);
+
+    const found = try rules.problems(allocator, tasks);
+    for (found) |p| printProblem(out, &idx, handle_len, p) catch |err| return stdoutErr(err);
+    out.flush() catch |err| return stdoutErr(err);
+    if (found.len > 0) return error.Reported;
+}
+
+// `<kind> #handle title`, and `-> #handle title` after it for a [parent, child] pair. An id
+// that names no task has no title; an unreadable task shows its raw payload instead.
+fn printProblem(out: *std.Io.Writer, idx: *const view.Index, handle_len: usize, p: rules.Problem) !void {
+    try out.writeAll(@tagName(p.kind));
+    for (p.ids, 0..) |id, i| {
+        var buf: [64]u8 = undefined;
+        try out.print("{s} {s}", .{ if (i > 0) " ->" else "", display.handleText(&buf, id, handle_len) });
+        const t = idx.by_id.get(id) orelse continue;
+        try out.print(" {s}", .{t.unreadable orelse display.title(t)});
+    }
+    try out.writeAll("\n");
+}
+
 fn refuseUnreadable(t: task.Task) !void {
     if (t.unreadable == null) return;
     std.debug.print("Task #{s} is unreadable: it can only be deleted.\n", .{t.id});
@@ -626,6 +663,7 @@ fn usage() void {
         \\                      --verbose   print the resulting task on success
         \\  delete <id>       Delete a task (accepts an id tail / #handle, e.g. delete a1b2)
         \\  done <id>         Mark a task done (accepts an id tail / #handle, e.g. done a1b2)
+        \\  check             Report broken tasks and structure; exits 1 if it printed any
         \\  completions <shell> Print shell completions (fish|bash|zsh)
         \\  init fish           Print the fish prompt-hook file to stdout
         \\  --version         Print the client version and exit

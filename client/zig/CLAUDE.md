@@ -59,7 +59,8 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
 ## Layout
 
 - `src/main.zig` — entry point + subcommand dispatch (`--version`, `completions <fish|bash|zsh>`,
-  `init fish`, `show`, `tui`, `add`, `update <id>`, `delete <id>`, `done <id>`, `help`).
+  `init fish`, `show`, `tui`, `add`, `update <id>`, `delete <id>`, `done <id>`, `check`, `help`).
+  `check` prints `rules.problems`, one line each, and exits 1 if there is any.
   `--version`, `completions` and `init` are all handled **before the config load** (they have to
   work on a machine with no config file and possibly no `$HOME`);
   `completions`/`init` print blobs embedded from `client/shell/` — see `src/shell.zig`. Uses the

@@ -7,6 +7,7 @@ _seshat() {
     'show:Show the task forest' 'tui:Interactive full-screen view'
     'add:Add a top-level task'  'update:Edit a task'
     'delete:Delete a task'      'done:Mark a task done'
+    'check:Report broken tasks and structure'
     'completions:Print shell completions' 'init:Print the fish prompt-hook file'
     'help:Print usage'
   )
