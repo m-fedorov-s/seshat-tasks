@@ -4,10 +4,10 @@
 _seshat() {
     local cur prev words cword split cmd i
     _init_completion -s -n : || return
-    local cmds="show tui add update delete done completions init help"
+    local cmds="show tui add update delete done check completions init help"
     for ((i=1; i<cword; i++)); do
         case ${words[i]} in
-            show|tui|add|update|delete|done|completions|init|help) cmd=${words[i]}; break;;
+            show|tui|add|update|delete|done|check|completions|init|help) cmd=${words[i]}; break;;
         esac
     done
     case $prev in

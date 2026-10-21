@@ -16,6 +16,13 @@ pub fn priorityLabel(p: Priority) []const u8 {
     return @tagName(p);
 }
 
+// The title to show: a placeholder for an unreadable task or a blank title.
+pub fn title(t: task.Task) []const u8 {
+    if (t.unreadable != null) return "(unreadable)";
+    if (task.isBlank(t.content.title)) return "(untitled)";
+    return t.content.title;
+}
+
 // Truncate to at most `max_cols` Unicode codepoints, never splitting a codepoint.
 // (Codepoint count, not grapheme width — wide chars may still misalign; documented v1 limit.)
 pub fn truncate(s: []const u8, max_cols: usize) []const u8 {
@@ -129,6 +136,12 @@ test "priorityLabel matches the tag names the CLI already prints" {
     try std.testing.expectEqualStrings("low", priorityLabel(.low));
     try std.testing.expectEqualStrings("medium", priorityLabel(.medium));
     try std.testing.expectEqualStrings("high", priorityLabel(.high));
+}
+
+test "title shows placeholders for an unreadable task and a blank title" {
+    try std.testing.expectEqualStrings("a", title(.{ .id = "A", .content = .{ .title = "a" }, .meta = .{} }));
+    try std.testing.expectEqualStrings("(untitled)", title(.{ .id = "A", .content = .{ .title = " \t" }, .meta = .{} }));
+    try std.testing.expectEqualStrings("(unreadable)", title(.{ .id = "A", .content = .{ .title = "" }, .meta = .{}, .unreadable = "x" }));
 }
 
 test "truncate is codepoint-safe and never splits a multi-byte character" {

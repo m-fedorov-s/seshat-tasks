@@ -14,9 +14,8 @@ const (
 )
 
 // Index gives O(1) lookup by id and parent resolution over a flat task slice.
-// The hierarchy is a forest; the server guarantees no cycles and no duplicate
-// child references (validate.go), but the walks below still carry a visited set
-// so a malformed response cannot hang the bot.
+// Nothing guarantees a forest: a task may sit in two lists or on a cycle, so the
+// walks below carry a visited set, and ListGroups lists unreachable tasks too.
 type Index struct {
 	byID   map[string]task.Task
 	parent map[string]string
@@ -143,6 +142,10 @@ func SubtreeMaxUrgency(t task.Task, ix *Index, now int64) int64 {
 // total order, equal-scoring tasks swap places between renders and page
 // boundaries move under the user. Ported from view.zig:385-397.
 func LessRoots(a, b task.Task, ix *Index, now int64) bool {
+	// 0. an unreadable task ranks after every other: its created_at of 0 would rank it as old
+	if a.Unreadable != b.Unreadable {
+		return !a.Unreadable
+	}
 	// 1. closed always sinks
 	ca, cb := a.Content.Status.Terminal(), b.Content.Status.Terminal()
 	if ca != cb {
@@ -197,7 +200,7 @@ func subtreeHasOpen(t task.Task, ix *Index, seen map[string]bool) bool {
 	for _, cid := range t.Content.ChildIDs {
 		child, ok := ix.Get(cid)
 		if !ok {
-			continue // dangling child id: the server forbids it, but do not crash
+			continue // dangling child id: do not crash
 		}
 		if subtreeHasOpen(child, ix, seen) {
 			return true
@@ -223,12 +226,13 @@ func expand(t task.Task, ix *Index, depth int, seen map[string]bool, out *Group)
 	}
 }
 
-// ListGroups selects the roots worth showing, ranks them, and expands each into
-// a group of indented rows.
+// ListGroups selects the roots worth showing, and every task no root reaches (so a
+// cycle is never hidden), ranks them, and expands each into a group of indented rows.
 func ListGroups(tasks []task.Task, ix *Index, now int64) []Group {
+	unreachable := task.Unreachable(tasks)
 	var roots []task.Task
 	for _, t := range tasks {
-		if !ix.IsRoot(t.ID) {
+		if !ix.IsRoot(t.ID) && !unreachable[t.ID] {
 			continue
 		}
 		if subtreeHasOpen(t, ix, make(map[string]bool)) {
@@ -358,7 +362,7 @@ func FindGroups(tasks []task.Task, ix *Index, needle string, now int64) ([]Group
 	for _, m := range matches {
 		row := Row{Task: m, Depth: 0}
 		if p, ok := ix.ParentOf(m.ID); ok {
-			row.ParentTitle = p.Content.Title
+			row.ParentTitle = titleOf(p)
 		}
 		groups = append(groups, Group{row})
 	}

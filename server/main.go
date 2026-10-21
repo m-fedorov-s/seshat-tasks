@@ -330,9 +330,8 @@ func main() {
 
 	tenants, err := OpenTenants(cfg.DataFile, cfg.RateLimit)
 	if errors.Is(err, bolt.ErrInvalid) {
-		log.Fatalf("%s is not a bbolt file — Stage 2 changed the storage format. Start with a "+
-			"fresh data_file, create a user with POST /api/admin/users/add, then load your old "+
-			"tasks with: go run ./test/seed -token <that token> <old.json>", cfg.DataFile)
+		log.Fatalf("%s is not a bbolt file — Stage 2 changed the storage format; start with a "+
+			"fresh data_file", cfg.DataFile)
 	}
 	if err != nil {
 		log.Fatalf("open data file: %v", err)

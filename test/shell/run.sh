@@ -417,7 +417,7 @@ test_complete_surface() {
 
 test_complete_subcommands() {
   run_fish "$tmp/bin" -n "$src_comp" "complete -C 'seshat '"
-  [ "$(complete_names)" = "add completions delete done help init show tui update " ] || { why="$(complete_names)"; return 1; }
+  [ "$(complete_names)" = "add check completions delete done help init show tui update " ] || { why="$(complete_names)"; return 1; }
 }
 
 test_complete_show_flags() {
@@ -479,7 +479,7 @@ test_bash_completions() {
     [ "$(printf '%s\n' "$out" | sort | tr '\n' ' ')" = "$want " ] || { why="'$line' -> $(echo $out) want '$want'"; return 1; }
   done
   drive_bash 'seshat ' seshat ''
-  [ "$(echo $out | wc -w)" -eq 10 ] || { why="seshat → $(echo $out)"; return 1; }
+  [ "$(echo $out | wc -w)" -eq 11 ] || { why="seshat → $(echo $out)"; return 1; }
   drive_bash 'seshat help ' seshat help ''
   [ -z "$out" ] || { why="help → $(echo $out)"; return 1; }
   # --flag=value splitting (bash-completion's -s), verified interactively against real bash
@@ -497,7 +497,7 @@ test_zsh_completions() {
   zsh -n "$shell/zsh/_seshat" || { why="syntax"; return 1; }
   local got
   got=$(zsh_names 'seshat ') || { why="zsh printed an error completing 'seshat '"; return 1; }
-  [ "$got" = "add completions delete done help init show tui update " ] || { why="seshat → $got"; return 1; }
+  [ "$got" = "add check completions delete done help init show tui update " ] || { why="seshat → $got"; return 1; }
   got=$(zsh_names 'seshat show --') || { why="zsh printed an error completing 'seshat show --'"; return 1; }
   [ "$got" = "--detailed --filter --flat --json --limit --no-color --open --sort " ] || { why="show -- → $got"; return 1; }
   got=$(zsh_names 'seshat show --filter status:') || { why="zsh printed an error completing --filter status:"; return 1; }

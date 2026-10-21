@@ -8,13 +8,12 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"testing"
 
 	"golang.org/x/time/rate"
 
-	"seshat/internal/task"
+	"seshat/internal/wire"
 )
 
 // testAdminToken is >= 32 characters (spec §6.2), like a real deployment's.
@@ -29,16 +28,12 @@ type testUser struct {
 }
 
 // newTestServer returns a server over a fresh two-user registry: Alice and Bob.
-//
-// Each tenant mints ids from its OWN namespace ("a1","a2"… / "b1","b2"…). With a
-// shared sequence Alice's first task and Bob's first task would both be "id1", and
-// every cross-tenant test would pass for the wrong reason.
 func newTestServer(t *testing.T) (*Server, testUser, testUser) {
 	t.Helper()
 	tn := openTestTenants(t)
 	srv := NewServer(tn, testAdminToken, defaultRateLimit)
 
-	mk := func(prefix string) testUser {
+	mk := func() testUser {
 		t.Helper()
 		tok, id, err := tn.Create()
 		if err != nil {
@@ -48,13 +43,9 @@ func newTestServer(t *testing.T) (*Server, testUser, testUser) {
 		if !ok {
 			t.Fatalf("Authenticate rejected a token it just minted")
 		}
-		// Same deterministic clock and counter as newTestStore.
-		tnt.store.now = func() int64 { return 1000 }
-		n := 0
-		tnt.store.newID = func() string { n++; return prefix + strconv.Itoa(n) }
 		return testUser{token: tok, id: id, tn: tnt, store: tnt.store}
 	}
-	return srv, mk("a"), mk("b")
+	return srv, mk(), mk()
 }
 
 func do(t *testing.T, srv *Server, method, path, secret, body string, hdr map[string]string) *httptest.ResponseRecorder {
@@ -71,21 +62,19 @@ func do(t *testing.T, srv *Server, method, path, secret, body string, hdr map[st
 	return rr
 }
 
-// addTask POSTs one minimal task as u and returns the server's copy of it.
-func addTask(t *testing.T, srv *Server, u testUser, title string) task.Task {
+// createTask writes one task as u through the handler and returns the server's copy.
+func createTask(t *testing.T, srv *Server, u testUser, id, payload string) wire.Task {
 	t.Helper()
-	rr := do(t, srv, "POST", "/api/tasks/add", u.token,
-		`{"content":{"title":"`+title+`","status":"todo","priority":"none"}}`, nil)
+	body, _ := json.Marshal(wire.WriteRequest{Create: []wire.Create{{ID: id, Payload: payload}}})
+	rr := do(t, srv, "POST", "/api/tasks/write", u.token, string(body), nil)
 	if rr.Code != http.StatusOK {
-		t.Fatalf("add %q: expected 200, got %d: %s", title, rr.Code, rr.Body.String())
+		t.Fatalf("create %s: expected 200, got %d: %s", id, rr.Code, rr.Body.String())
 	}
-	var resp struct {
-		Task task.Task `json:"task"`
+	var resp wire.Tasks
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil || len(resp.Tasks) != 1 {
+		t.Fatalf("create %s: response %s (%v)", id, rr.Body.String(), err)
 	}
-	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("add %q: decode response: %v", title, err)
-	}
-	return resp.Task
+	return resp.Tasks[0]
 }
 
 // TestAuthMatrix pins the chokepoint: nothing reaches a route without a valid
@@ -111,6 +100,7 @@ func TestAuthMatrix(t *testing.T) {
 		{"admin token on task path", "GET", "/api/tasks/get", testAdminToken, http.StatusForbidden},
 		{"unknown task path, token", "GET", "/api/tasks/nope", alice.token, http.StatusNotFound},
 		{"unknown task path, none", "GET", "/api/tasks/nope", "", http.StatusForbidden},
+		{"removed add path, token", "POST", "/api/tasks/add", alice.token, http.StatusNotFound},
 		{"root path, none", "GET", "/", "", http.StatusForbidden},
 		// admin routes are POST-only (F2); the 403 rows below reach the auth check
 		// before the method check, so they stay GET and must still be 403.
@@ -309,13 +299,8 @@ func TestGetReturnsETag(t *testing.T) {
 	if got := rr.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf(`Cache-Control = %q, want "no-store"`, got)
 	}
-	var resp struct {
-		StateVersion uint64      `json:"state_version"`
-		Tasks        []task.Task `json:"tasks"`
-	}
-	json.Unmarshal(rr.Body.Bytes(), &resp)
-	if resp.StateVersion != 0 || len(resp.Tasks) != 0 {
-		t.Fatalf("unexpected body: %+v", resp)
+	if body := strings.TrimSpace(rr.Body.String()); body != `{"state_version":0,"tasks":[]}` {
+		t.Fatalf("unexpected body: %s", body)
 	}
 }
 
@@ -333,54 +318,54 @@ func TestGetNotModified(t *testing.T) {
 	}
 }
 
-func TestAddThenGet(t *testing.T) {
+// The server never reads a payload: whatever it holds comes back as the same string, once
+// JSON-decoded (Go escapes <, > and & on the way out).
+func TestWriteThenGetReturnsTheSamePayload(t *testing.T) {
 	srv, alice, _ := newTestServer(t)
-	rr := do(t, srv, "POST", "/api/tasks/add", alice.token, `{"content":{"title":"hi","status":"todo","priority":"none"}}`, nil)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	created := createTask(t, srv, alice, tid(1), `not json: <hi> & "bye"`)
+	if created != (wire.Task{ID: tid(1), Version: 1, Payload: `not json: <hi> & "bye"`}) {
+		t.Fatalf("created = %+v", created)
 	}
-	var resp struct {
-		StateVersion uint64    `json:"state_version"`
-		Task         task.Task `json:"task"`
+	rr := do(t, srv, "GET", "/api/tasks/get", alice.token, "", nil)
+	var resp wire.Tasks
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
 	}
-	json.Unmarshal(rr.Body.Bytes(), &resp)
-	if resp.Task.ID == "" || resp.StateVersion != 1 {
-		t.Fatalf("bad add response: %+v", resp)
+	if resp.StateVersion != 1 || len(resp.Tasks) != 1 || resp.Tasks[0] != created {
+		t.Fatalf("get = %+v", resp)
 	}
 }
 
-func TestAddBadInputIs400(t *testing.T) {
+func TestWriteRefusesBadBodiesWith400(t *testing.T) {
 	srv, alice, _ := newTestServer(t)
-	rr := do(t, srv, "POST", "/api/tasks/add", alice.token, `{not json`, nil)
-	if rr.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %d", rr.Code)
+	for name, body := range map[string]string{
+		"not JSON":            `{not json`,
+		"a misspelt list":     `{"create":[{"id":"` + tid(1) + `","payload":"x"}],"updates":[{"id":"` + tid(2) + `","expected_version":1,"payload":"x"}]}`,
+		"an unknown op key":   `{"create":[{"id":"` + tid(1) + `","payload":"x","content":{}}]}`,
+		"no operation at all": `{}`,
+	} {
+		rr := do(t, srv, "POST", "/api/tasks/write", alice.token, body, nil)
+		if rr.Code != http.StatusBadRequest {
+			t.Errorf("%s: expected 400, got %d: %s", name, rr.Code, rr.Body.String())
+		}
+	}
+	if sv := stateVersion(t, srv, alice); sv != 0 {
+		t.Fatalf("a refused body moved state_version to %d", sv)
 	}
 }
 
-func TestUpdateConflictIs409(t *testing.T) {
+func TestWriteConflictIs409WithTheStoredTasks(t *testing.T) {
 	srv, alice, _ := newTestServer(t)
-	tk, _, _ := alice.store.Add(task.AddRequest{Content: task.Content{Title: "x", Status: task.StatusTodo, Priority: task.PriorityNone}})
-	body := `{"updates":[{"id":"` + tk.ID + `","content":{"title":"y","status":"todo","priority":"none"},"expected_version":99}]}`
-	rr := do(t, srv, "POST", "/api/tasks/update", alice.token, body, nil)
+	stored := createTask(t, srv, alice, tid(1), "v1")
+	body := `{"update":[{"id":"` + tid(1) + `","expected_version":99,"payload":"v2"}]}`
+	rr := do(t, srv, "POST", "/api/tasks/write", alice.token, body, nil)
 	if rr.Code != http.StatusConflict {
 		t.Fatalf("expected 409, got %d", rr.Code)
 	}
-	var resp struct {
-		Conflicts []task.Task `json:"conflicts"`
-	}
+	var resp wire.Conflicts
 	json.Unmarshal(rr.Body.Bytes(), &resp)
-	if len(resp.Conflicts) != 1 {
-		t.Fatalf("expected 1 conflict, got %+v", resp.Conflicts)
-	}
-}
-
-func TestDeleteHandler(t *testing.T) {
-	srv, alice, _ := newTestServer(t)
-	tk, _, _ := alice.store.Add(task.AddRequest{Content: task.Content{Title: "x", Status: task.StatusTodo, Priority: task.PriorityNone}})
-	body := `{"id":"` + tk.ID + `"}`
-	rr := do(t, srv, "POST", "/api/tasks/delete", alice.token, body, nil)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", rr.Code)
+	if len(resp.Conflicts) != 1 || resp.Conflicts[0] != stored {
+		t.Fatalf("conflicts = %+v, want [%+v]", resp.Conflicts, stored)
 	}
 }
 
@@ -498,8 +483,8 @@ func TestOversizedBodyIs413NotBadRequest(t *testing.T) {
 	// A structurally VALID request that is simply too large — so a 400 here would
 	// prove the size limit was misclassified as a JSON syntax error.
 	huge := strings.Repeat("a", (1<<20)+1024)
-	body := `{"content":{"title":"` + huge + `","status":"todo","priority":"none"}}`
-	rr := do(t, srv, "POST", "/api/tasks/add", alice.token, body, nil)
+	body := `{"create":[{"id":"` + tid(1) + `","payload":"` + huge + `"}]}`
+	rr := do(t, srv, "POST", "/api/tasks/write", alice.token, body, nil)
 	if rr.Code != http.StatusRequestEntityTooLarge {
 		// Truncate: the response echoes the task, so the untruncated body would dump
 		// more than a megabyte into the test log.

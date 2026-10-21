@@ -61,11 +61,10 @@ fn walk(
         // nothing and stop recursing — `on_path` alone is what guarantees
         // termination. This makes every score inside a cycle approximate (an
         // undercount of `sub`/`attention`/`descendants`, since the closing edge's
-        // contribution is dropped), not exact. That is accepted: the server
-        // rejects cycles on every mutation and on data-file load (see
-        // server/validate.go), so cyclic data cannot arise from a well-behaved
-        // server. This branch exists only so malformed data degrades gracefully
-        // (terminates with approximate numbers) instead of recursing forever.
+        // contribution is dropped), not exact. That is accepted: the server no
+        // longer checks the forest, so cyclic data can arrive, and this branch lets it
+        // degrade gracefully (terminates with approximate numbers) instead of
+        // recursing forever.
         return .{
             .own = 0,
             .sub = 0,

@@ -48,15 +48,14 @@ cat -v out.txt   # reveal the raw ANSI escape bytes
 - `run-server.sh` — build + run the server. It passes `-config dev/server.yaml` and unsets the
   server's `SESHAT_*` variables, so that file is the dev server's whole configuration: to try an
   override, edit it.
-- `seed.sh` — create (or rotate) the dev user, then POST a realistic dataset to the running
-  server. `SESHAT_DEV_URL` / `SESHAT_DEV_ADMIN_TOKEN` override its defaults (the `SESHAT_*`
+- `seed.sh` — create (or rotate) the dev user, then load a realistic dataset into the running
+  server through `test/seed`. `SESHAT_DEV_URL` / `SESHAT_DEV_ADMIN_TOKEN` override its defaults (the `SESHAT_*`
   names belong to the server).
 - `seshat.sh` — build + run the client against the dev server.
 - `../test/broken-pipe.sh` — integration test: piped output must exit 0 (`make client-integration-test`).
 
 ## Reset
 Stop the server, `rm dev/seshat-dev.db dev/.user-id dev/client.json`, start it again, run
-`dev/seed.sh`. The pre-Stage-2 dataset `dev/seshat-dev-data.json` can be loaded into the dev
-user with `go run ./test/seed -token "$(jq -r .secret dev/client.json)" dev/seshat-dev-data.json`.
+`dev/seed.sh`.
 
 Also available as `make dev-server` and `make dev-seed`.

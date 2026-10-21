@@ -190,8 +190,9 @@ pub fn applyPatch(base: Content, p: Patch) Content {
 }
 
 pub const ValidationError = error{EmptyTitle};
+// Rejects a blank title (task.isBlank); status and priority are always known here.
 pub fn validate(c: Content) ValidationError!void {
-    if (c.title.len == 0) return error.EmptyTitle;
+    if (task.isBlank(c.title)) return error.EmptyTitle;
 }
 
 pub const flag_specs = [_]args.OptionSpec{
@@ -463,9 +464,11 @@ test "Patch.isEmpty" {
     try std.testing.expect(!(Patch{ .title = .{ .set = "x" } }).isEmpty());
 }
 
-test "validate rejects empty title" {
+test "validate rejects a blank title" {
     try std.testing.expectError(error.EmptyTitle, validate(.{ .title = "" }));
+    try std.testing.expectError(error.EmptyTitle, validate(.{ .title = " \t\r\n" }));
     try validate(.{ .title = "ok" });
+    try validate(.{ .title = "\x0b" });
 }
 
 test "splitTags: empty clears, drops empty segments, trims" {

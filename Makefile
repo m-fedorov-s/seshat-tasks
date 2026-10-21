@@ -1,7 +1,7 @@
 .PHONY: schema-test server-test dev-server dev-seed client-integration-test bot-test shell-test install docker-build docker-smoke
 
 server-test:
-	go test -race ./server/... ./internal/...
+	go test -race ./server/... ./internal/... ./test/seed/...
 
 # Local dev: run the server, and seed it with a realistic dataset (see dev/README.md).
 dev-server:
@@ -10,9 +10,9 @@ dev-server:
 dev-seed:
 	./dev/seed.sh
 
-# Runs the Go schema-consistency tests. The Zig half is added in the client plan.
+# The shared task contract (schema/): the Go half, then the Zig half.
 schema-test:
-	go test ./internal/task/ -run 'TestFixtures|TestFixtureRoundTrip|TestUnknownFields'
+	go test ./internal/task/ -run TestSchema
 	cd client/zig && zig test src/schema_test.zig
 
 bot-test:

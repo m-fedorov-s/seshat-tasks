@@ -182,8 +182,7 @@ func TestRankSinksClosedTasks(t *testing.T) {
 	}
 }
 
-// A malformed forest must not hang the bot. The server validates against cycles,
-// but a client that trusts that absolutely is one bug away from an infinite loop.
+// A malformed forest must not hang the bot: the server does not check the forest.
 func TestSubtreeWalkToleratesACycle(t *testing.T) {
 	tasks := []task.Task{
 		mk("a", withChildren("b")),
@@ -216,6 +215,30 @@ func TestListGroupsKeepsAClosedParentThatHasAnOpenChild(t *testing.T) {
 	want := [][]string{{"parent", "kid"}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v — a done parent must be retained as context so its open child is not erased", got, want)
+	}
+}
+
+// D6: a cycle has no root above it, and /list must not hide it.
+func TestListGroupsListsUnreachableTasks(t *testing.T) {
+	tasks := []task.Task{
+		mk("r", withCreated(1)),
+		mk("a", withCreated(2), withChildren("b")),
+		mk("b", withCreated(3), withChildren("a")),
+	}
+	got := groupIDs(ListGroups(tasks, BuildIndex(tasks), 0))
+	want := [][]string{{"r"}, {"a", "b"}, {"b", "a"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestRankPutsAnUnreadableTaskLast(t *testing.T) {
+	unreadable := mk("u", withCreated(1))
+	unreadable.Unreadable = true
+	tasks := []task.Task{unreadable, mk("done", withCreated(2), withStatus(task.StatusDone)), mk("open", withCreated(3))}
+	RankRoots(tasks, BuildIndex(tasks), 0)
+	if tasks[0].ID != "open" || tasks[1].ID != "done" || tasks[2].ID != "u" {
+		t.Fatalf("order = %s, %s, %s", tasks[0].ID, tasks[1].ID, tasks[2].ID)
 	}
 }
 

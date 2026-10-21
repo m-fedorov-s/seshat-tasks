@@ -60,6 +60,17 @@ func FormatDue(due *int64, now int64, offsetMin int) string {
 	}
 }
 
+// titleOf is the title to show: a placeholder for an unreadable task or a blank title.
+func titleOf(t task.Task) string {
+	switch {
+	case t.Unreadable:
+		return "(unreadable)"
+	case task.Blank(t.Content.Title):
+		return "(untitled)"
+	}
+	return t.Content.Title
+}
+
 func StatusGlyph(s task.Status) string {
 	switch s {
 	case task.StatusInProgress:
@@ -93,7 +104,7 @@ func RenderPage(p Page, query string, overflow int, now int64, offsetMin int) (s
 	for i, r := range p.Rows {
 		indent := strings.Repeat("  ", r.Depth)
 		fmt.Fprintf(&b, "%d. %s%s %s", i+1, indent, StatusGlyph(r.Task.Content.Status),
-			EscapeHTML(r.Task.Content.Title))
+			EscapeHTML(titleOf(r.Task)))
 		if r.ParentTitle != "" {
 			fmt.Fprintf(&b, " <i>in %s</i>", EscapeHTML(r.ParentTitle))
 		}
@@ -167,9 +178,12 @@ func (o Origin) act(kind ActionKind, taskID, arg string) Action {
 // spaces do not survive.
 func CardText(t task.Task, ix *Index, now int64, offsetMin int) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s <b>%s</b>\n", StatusGlyph(t.Content.Status), EscapeHTML(t.Content.Title))
+	fmt.Fprintf(&b, "%s <b>%s</b>\n", StatusGlyph(t.Content.Status), EscapeHTML(titleOf(t)))
 	if p, ok := ix.ParentOf(t.ID); ok {
-		fmt.Fprintf(&b, "<i>in %s</i>\n", EscapeHTML(p.Content.Title))
+		fmt.Fprintf(&b, "<i>in %s</i>\n", EscapeHTML(titleOf(p)))
+	}
+	if t.Unreadable {
+		return b.String() + "\nThis task's data can't be read. It can only be deleted.\n"
 	}
 	if t.Content.Description != "" {
 		fmt.Fprintf(&b, "\n%s\n", EscapeHTML(t.Content.Description))
@@ -199,8 +213,16 @@ func CardText(t task.Task, ix *Index, now int64, offsetMin int) string {
 	return b.String()
 }
 
+// CardKeyboard offers every edit, or only Delete (and Back) for an unreadable task.
 func CardKeyboard(t task.Task, o Origin) [][]Button {
 	id := t.ID
+	last := []Button{{"🗑 Delete", o.act(KindConfirmDelete, id, "")}}
+	if o.HasList {
+		last = append(last, Button{"◀ Back", o.act(KindBack, id, "")})
+	}
+	if t.Unreadable {
+		return [][]Button{last}
+	}
 	kb := [][]Button{
 		{
 			{"✓ Done", o.act(KindDone, id, "")},
@@ -219,10 +241,6 @@ func CardKeyboard(t task.Task, o Origin) [][]Button {
 			{"✎ Title", o.act(KindPromptField, id, "title")},
 			{"✎ Description", o.act(KindPromptField, id, "description")},
 		},
-	}
-	last := []Button{{"🗑 Delete", o.act(KindConfirmDelete, id, "")}}
-	if o.HasList {
-		last = append(last, Button{"◀ Back", o.act(KindBack, id, "")})
 	}
 	return append(kb, last)
 }
@@ -268,12 +286,11 @@ func DuePickerKeyboard(taskID string, o Origin) [][]Button {
 	})
 }
 
-// DeleteConfirmText names the consequence. server/store.go:364 deletes
-// non-recursively — "its former children become unreferenced roots" — and a phone
-// user cannot see that from a card, so silently detaching a subtree must not be
-// the outcome of a two-tap gesture.
+// DeleteConfirmText names the consequence. A delete is non-recursive — the task's
+// children become roots (task.PlanDelete) — and a phone user cannot see that from a
+// card, so silently detaching a subtree must not be the outcome of a two-tap gesture.
 func DeleteConfirmText(t task.Task) string {
-	msg := fmt.Sprintf("Delete <b>%s</b>?", EscapeHTML(t.Content.Title))
+	msg := fmt.Sprintf("Delete <b>%s</b>?", EscapeHTML(titleOf(t)))
 	if n := len(t.Content.ChildIDs); n > 0 {
 		msg += fmt.Sprintf("\n\nIts %d subtask(s) will become top-level tasks.", n)
 	}

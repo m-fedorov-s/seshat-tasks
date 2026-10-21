@@ -10,7 +10,7 @@ import (
 
 	"golang.org/x/time/rate"
 
-	"seshat/internal/task"
+	"seshat/internal/wire"
 )
 
 // defaultRateLimit is the requests-per-second ceiling when config omits one, applied
@@ -19,7 +19,7 @@ import (
 // another.
 const defaultRateLimit = 10
 
-// maxBodyBytes caps request bodies. Without it, a single POST with a huge title is
+// maxBodyBytes caps request bodies. Without it, a single POST with a huge payload is
 // accepted, held in memory for the process lifetime, and re-serialized to disk on
 // every subsequent write.
 const maxBodyBytes = 1 << 20 // 1 MiB
@@ -74,10 +74,8 @@ type taskHandler func(w http.ResponseWriter, r *http.Request, st *Store)
 // tenant in a context value.
 func (s *Server) tenantBranch() http.Handler {
 	routes := map[string]taskHandler{
-		"/api/tasks/get":    handleGet,
-		"/api/tasks/add":    handleAdd,
-		"/api/tasks/update": handleUpdate,
-		"/api/tasks/delete": handleDelete,
+		"/api/tasks/get":   handleGet,
+		"/api/tasks/write": handleWrite,
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tn, ok := s.tenants.Authenticate(r.Header.Get("Authorization"))
@@ -113,17 +111,12 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 func writeErr(w http.ResponseWriter, err error) {
 	var ve *ValidationError
 	var ce *ConflictError
-	var ie *InvariantError
 	var te *TooLargeError
 	switch {
 	case errors.As(err, &ve):
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": ve.Msg})
 	case errors.As(err, &ce):
-		writeJSON(w, http.StatusConflict, map[string]any{"conflicts": ce.Conflicts})
-	case errors.As(err, &ie):
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
-			"error": ie.Error(), "invariant": ie.Invariant, "ids": ie.IDs,
-		})
+		writeJSON(w, http.StatusConflict, wire.Conflicts{Conflicts: ce.Conflicts})
 	case errors.As(err, &te):
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": te.Error()})
 	case errors.Is(err, ErrNotFound):
@@ -154,55 +147,27 @@ func handleGet(w http.ResponseWriter, r *http.Request, st *Store) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	tasks := make([]task.Task, 0, len(snap.Tasks))
+	tasks := make([]wire.Task, 0, len(snap.Tasks))
 	for _, t := range snap.Tasks {
 		tasks = append(tasks, t)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"state_version": snap.StateVersion, "tasks": tasks})
+	writeJSON(w, http.StatusOK, wire.Tasks{StateVersion: snap.StateVersion, Tasks: tasks})
 }
 
-func handleAdd(w http.ResponseWriter, r *http.Request, st *Store) {
-	var req task.AddRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+// handleWrite decodes strictly: a misspelt key would otherwise drop part of an atomic
+// request without a word.
+func handleWrite(w http.ResponseWriter, r *http.Request, st *Store) {
+	var req wire.WriteRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
 		writeErr(w, decodeErr(err))
 		return
 	}
-	tk, sv, err := st.Add(req)
+	tasks, sv, err := st.Write(req)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"state_version": sv, "task": tk})
-}
-
-func handleUpdate(w http.ResponseWriter, r *http.Request, st *Store) {
-	var req struct {
-		Updates []task.UpdateOp `json:"updates"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, decodeErr(err))
-		return
-	}
-	tasks, sv, err := st.Update(req.Updates)
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"state_version": sv, "tasks": tasks})
-}
-
-func handleDelete(w http.ResponseWriter, r *http.Request, st *Store) {
-	var req struct {
-		ID string `json:"id"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, decodeErr(err))
-		return
-	}
-	sv, err := st.Delete(req.ID)
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"state_version": sv, "deleted": req.ID})
+	writeJSON(w, http.StatusOK, wire.Tasks{StateVersion: sv, Tasks: tasks})
 }

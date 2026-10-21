@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"seshat/internal/task"
+	"seshat/internal/wire"
 )
 
 // APIError is a non-2xx response from seshat, carrying the status so callers can
@@ -98,44 +99,31 @@ func (c *Client) do(ctx context.Context, path, token string, in, out any) error 
 }
 
 func (c *Client) Get(ctx context.Context, token string) ([]task.Task, error) {
-	var out struct {
-		StateVersion uint64      `json:"state_version"`
-		Tasks        []task.Task `json:"tasks"`
-	}
+	var out wire.Tasks
 	if err := c.do(ctx, "/api/tasks/get", token, nil, &out); err != nil {
 		return nil, err
 	}
-	return out.Tasks, nil
+	return fromWire(out.Tasks)
 }
 
-func (c *Client) Add(ctx context.Context, token string, req task.AddRequest) (task.Task, error) {
-	var out struct {
-		StateVersion uint64    `json:"state_version"`
-		Task         task.Task `json:"task"`
-	}
-	if err := c.do(ctx, "/api/tasks/add", token, req, &out); err != nil {
-		return task.Task{}, err
-	}
-	return out.Task, nil
-}
-
-func (c *Client) Update(ctx context.Context, token string, ops []task.UpdateOp) ([]task.Task, error) {
-	in := struct {
-		Updates []task.UpdateOp `json:"updates"`
-	}{Updates: ops}
-	var out struct {
-		StateVersion uint64      `json:"state_version"`
-		Tasks        []task.Task `json:"tasks"`
-	}
-	if err := c.do(ctx, "/api/tasks/update", token, in, &out); err != nil {
+// Write sends one atomic write and returns the created and updated tasks, as stored.
+func (c *Client) Write(ctx context.Context, token string, req wire.WriteRequest) ([]task.Task, error) {
+	var out wire.Tasks
+	if err := c.do(ctx, "/api/tasks/write", token, req, &out); err != nil {
 		return nil, err
 	}
-	return out.Tasks, nil
+	return fromWire(out.Tasks)
 }
 
-func (c *Client) Delete(ctx context.Context, token, id string) error {
-	in := struct {
-		ID string `json:"id"`
-	}{ID: id}
-	return c.do(ctx, "/api/tasks/delete", token, in, nil)
+// fromWire decodes each payload on its own, so one bad payload is one unreadable task. The
+// envelope is strict: a task without an id, a version or a payload fails the whole response.
+func fromWire(ws []wire.Task) ([]task.Task, error) {
+	out := make([]task.Task, 0, len(ws))
+	for _, w := range ws {
+		if w.ID == "" || w.Version == 0 || w.Payload == "" {
+			return nil, fmt.Errorf("malformed task %q in the server's response", w.ID)
+		}
+		out = append(out, task.FromWire(w))
+	}
+	return out, nil
 }

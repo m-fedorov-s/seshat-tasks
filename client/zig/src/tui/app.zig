@@ -44,9 +44,10 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 
 const api = @import("../api/client.zig");
-const types = @import("../api/types.zig");
 const taskmod = @import("../core/task.zig");
 const Content = taskmod.Content;
+const Task = taskmod.Task;
+const rules = @import("../core/rules.zig");
 const view = @import("../core/view.zig");
 const model = @import("model.zig");
 const render = @import("render.zig");
@@ -142,36 +143,29 @@ const Delivery = struct {
 // worker a `Command` straight from `update`.
 const Job = union(enum) {
     fetch,
-    commit: struct { id: []const u8, expected_version: u64, content: Content },
-    create: Content,
-    delete: []const u8,
+    write: rules.Write,
 };
 
 // Perform a job. Every allocation comes from `a` (the request arena), so the
-// tasks handed back through the result event die with it.
-fn perform(a: std.mem.Allocator, client: *api.Client, job: Job) !model.Event {
-    switch (job) {
+// tasks handed back through the result event die with it. `w` is the request
+// `execute` built for `cmd`, which says what a 200 means.
+fn perform(a: std.mem.Allocator, client: *api.Client, job: Job, cmd: std.meta.Tag(model.Command)) !model.Event {
+    const w = switch (job) {
         .fetch => return .{ .tasks_loaded = try client.fetchTasks(a) },
-        .commit => |c| {
-            const ops = [_]types.UpdateOp{.{
-                .id = c.id,
-                .content = c.content,
-                .expected_version = c.expected_version,
-            }};
-            // A 409 is an OUTCOME, not an error (api/client.zig): the server's
-            // conflict body already carries the fresh tasks the model reconciles
-            // against, and there is no single-task GET to fall back on.
-            return switch (try client.updateTasks(a, &ops)) {
-                .ok => |tasks| .{ .commit_ok = tasks },
-                .conflict => |tasks| .{ .conflict = tasks },
-            };
+        .write => |w| w,
+    };
+    // A 409 and a 404 are OUTCOMES, not errors (api/client.zig): the server's
+    // conflict body already carries the fresh tasks the model reconciles against,
+    // and there is no single-task GET to fall back on.
+    return switch (try client.writeTasks(a, w)) {
+        .conflict => |tasks| .{ .conflict = tasks },
+        .not_found => .not_found,
+        .ok => |tasks| switch (cmd) {
+            .commit => .{ .commit_ok = tasks },
+            .create => if (tasks.len == 1) .{ .create_ok = tasks[0] } else error.UnexpectedResponse,
+            else => .delete_ok,
         },
-        .create => |content| return .{ .create_ok = try client.addTask(a, content, null) },
-        .delete => |id| {
-            try client.deleteTask(a, id);
-            return .delete_ok;
-        },
-    }
+    };
 }
 
 // Turn a failed request into the model's `.request_failed`.
@@ -203,9 +197,9 @@ fn failEvent(a: std.mem.Allocator, client: *api.Client, err: anyerror) model.Eve
 // The worker body, run off the loop by `io.async` so rendering and input never wait on
 // the network (spec §6). Requests carry a `config.timeout_ms` deadline (see `deadlined` in
 // api/client.zig), so a wedged server costs a refresh, not the session.
-fn runRequest(client: *api.Client, loop: *Loop, req: *Request, job: Job) void {
+fn runRequest(client: *api.Client, loop: *Loop, req: *Request, job: Job, cmd: std.meta.Tag(model.Command)) void {
     const a = req.arena.allocator();
-    const ev: model.Event = perform(a, client, job) catch |err| failEvent(a, client, err);
+    const ev: model.Event = perform(a, client, job, cmd) catch |err| failEvent(a, client, err);
     // Posting is the LAST thing the worker does, which is what makes the
     // `future.await` in `retire` return immediately rather than block the loop.
     // A failed post (the queue is 512 deep, so effectively only cancelation) just
@@ -634,13 +628,15 @@ fn execute(
 
     const job: Job = switch (cmd) {
         .fetch => .fetch,
-        .commit => |c| .{ .commit = .{
-            .id = try a.dupe(u8, c.id),
-            .expected_version = c.expected_version,
-            .content = try dupeContent(a, c.content),
-        } },
-        .create => |content| .{ .create = try dupeContent(a, content) },
-        .delete => |id| .{ .delete = try a.dupe(u8, id) },
+        .commit => |t| .{ .write = .{ .update = try dupeTasks(a, &.{t}) } },
+        .create => |content| blk: {
+            var bytes: [16]u8 = undefined;
+            io.random(&bytes);
+            const id = rules.encodeId(bytes);
+            const t = rules.created(&id, content, nowSeconds(io));
+            break :blk .{ .write = .{ .create = try dupeTasks(a, &.{t}) } };
+        },
+        .delete => |w| .{ .write = .{ .update = try dupeTasks(a, w.update), .delete = try dupeTasks(a, w.delete) } },
         .none, .quit, .open_editor => unreachable, // returned above
     };
 
@@ -651,7 +647,13 @@ fn execute(
     //
     // Nothing between here and the assignment can fail, so `req` is never
     // stranded with a future the loop will not await.
-    req.future = io.async(runRequest, .{ client, loop, req, job });
+    req.future = io.async(runRequest, .{ client, loop, req, job, std.meta.activeTag(cmd) });
+}
+
+fn dupeTasks(a: std.mem.Allocator, src: []const Task) ![]Task {
+    const out = try a.alloc(Task, src.len);
+    for (src, out) |t, *d| d.* = .{ .id = try a.dupe(u8, t.id), .content = try dupeContent(a, t.content), .meta = t.meta };
+    return out;
 }
 
 fn dupeContent(a: std.mem.Allocator, c: Content) !Content {

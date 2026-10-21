@@ -136,9 +136,6 @@ With the server running, create a user:
 `./server/seshat -version` prints `seshat-server <tag>` on a release build and
 `seshat-server dev (<git revision>)` on a local one, and exits without reading any config.
 
-Coming from a pre-Stage-2 JSON data file? Start the server on a fresh `data_file`, create a
-user, then `go run ./test/seed -token <token> old.json`.
-
 To poke at it without touching real data, `make dev-server` and `make dev-seed` spin up a
 throwaway server on port 8799 with a realistic dataset — see [`dev/README.md`](dev/README.md).
 
@@ -179,6 +176,7 @@ seshat add "Write the docs" --priority high --due 2026-08-14 --tags work,writing
 seshat update a1b2 --status in_progress --dry-run
 seshat done a1b2
 seshat delete a1b2
+seshat check                         # report broken tasks and structure
 
 seshat completions fish > ~/.config/fish/completions/seshat.fish
 seshat init fish > ~/.config/fish/conf.d/seshat.fish
@@ -187,6 +185,11 @@ seshat init fish > ~/.config/fish/conf.d/seshat.fish
 Every command that takes an id accepts a **tail** of it, or the `#handle` shown in the output —
 whatever is unambiguous. Filters match **subtrees**: `--filter tag:ops` keeps a root whose child
 is tagged `ops`, rather than erasing it.
+
+`seshat check` prints one line per problem — a child id that names no task, an id twice in one
+list, a task in two lists, a task no root reaches, a task whose data cannot be read (with its
+raw text), a blank title — exits 1 if it printed any, and changes nothing. Deleting tasks is
+the only way to undo a broken structure.
 
 `seshat --version` reports a build-time `git describe`. Piping into something that closes early
 (`seshat show | head`) exits 0, as Unix expects.
@@ -209,8 +212,9 @@ commands per shell — see [`client/shell/README.md`](client/shell/README.md).
 
 | | |
 | --- | --- |
-| `server/` | Go HTTP server. Per-user isolated stores in one bbolt file; per-user tokens in the `Authorization` header; an admin API creates and deletes users. Per-task versions give optimistic concurrency. |
-| `internal/task/` | The `Task` contract as Go types (`Task`, `Content`, `Meta`, `Status`, `Priority`, `AddRequest`, `UpdateOp`), shared by the server and the Go bot below. |
+| `server/` | Go HTTP server. Per-user isolated stores in one bbolt file; per-user tokens in the `Authorization` header; an admin API creates and deletes users. It stores each task as an id, a version and a payload it never reads; per-task versions give optimistic concurrency. |
+| `internal/wire/` | A task as the server stores and serves it, and the bodies of the task endpoints: shared by the server, the bot and `test/seed`. |
+| `internal/task/` | The client side of the task model as Go types: the payload codec and the rules the clients enforce, shared by the bot and `test/seed`. |
 | `schema/` | The `Task` contract shared across languages — JSON Schema, prose, and golden fixtures. |
 | `client/zig/` | The canonical client (Zig 0.16). CLI plus TUI; see [`client/zig/CLAUDE.md`](client/zig/CLAUDE.md). |
 | `client/shell/` | Shell integration files (fish in fisher layout, bash, zsh); a required build input of `client/zig/`, embedded and printed by `seshat completions`/`init`. |

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"seshat/internal/task"
+	"seshat/internal/wire"
 )
 
 // Sender is the seam between the handlers and Telegram. Handlers depend on this
@@ -27,9 +28,11 @@ type Sender interface {
 
 // msgTaskGone is shown whenever a task turns out to be absent from the freshly
 // fetched state — deleted from another client while this bot was showing (or
-// about to act on) it. One wording, used at every call site, including
-// DoDelete's 404 path, which used to diverge ("That task was already gone.").
+// about to act on) it. One wording, used at every call site.
 const msgTaskGone = "That task no longer exists — it may have been deleted elsewhere."
+
+// msgUnreadable answers an edit of a task whose payload did not decode.
+const msgUnreadable = "That task can't be read — it can only be deleted."
 
 // msgInternalError is shown for the bot's own bugs — an unhandled action kind,
 // an unknown due keyword, or a panic recovered in main.go's dispatch — so the
@@ -152,9 +155,9 @@ func userMessage(err error) string {
 			return "seshat rejected the token — check the bot's config."
 		case http.StatusTooManyRequests:
 			return "seshat is rate-limiting — try again in a moment."
-		case http.StatusNotFound:
-			return msgTaskGone
-		case http.StatusConflict:
+		// A write's 404 means something it named is gone, not necessarily the task
+		// the user acted on: only a refetch can say that.
+		case http.StatusNotFound, http.StatusConflict:
 			return "That task changed underneath me — reopen it."
 		default:
 			return EscapeHTML(ae.Msg)
@@ -188,19 +191,20 @@ func (b *Bot) Capture(ctx context.Context, chatID int64, token, text, note strin
 		_, err := b.s.Send(ctx, chatID, "A task needs a title.", nil)
 		return err
 	}
-	created, err := b.api.Add(ctx, token, task.AddRequest{
-		Content: task.Content{
-			Title:       title,
-			Description: desc,
-			Status:      task.StatusTodo,
-			Priority:    task.PriorityNone,
-			ChildIDs:    []string{},
-			Tags:        []string{},
-		},
-	})
+	t := task.Created(task.Content{
+		Title:       title,
+		Description: desc,
+		Status:      task.StatusTodo,
+		Priority:    task.PriorityNone,
+	}, b.now())
+	written, err := b.api.Write(ctx, token, wire.WriteRequest{Create: []wire.Create{task.ToCreate(t)}})
+	if err == nil && len(written) != 1 {
+		err = errors.New("the server echoed no created task")
+	}
 	if err != nil {
 		return b.fail(ctx, chatID, err)
 	}
+	created := written[0]
 	// A card reached by capture has no originating page, so Origin.HasList is
 	// false and no Back button is rendered.
 	ix := BuildIndex([]task.Task{created})
@@ -266,13 +270,13 @@ func (b *Bot) OpenCard(ctx context.Context, chatID, editMsgID int64, token, task
 // from another client while a card was open.
 var errTaskGone = errors.New("task no longer exists")
 
-// applyEdit is the read-modify-write cycle. /api/tasks/update replaces content
-// wholesale and takes an expected_version, so we must fetch, mutate a copy, and
-// send the whole content block back.
+// applyEdit is the read-modify-write cycle. An update replaces the whole payload
+// and takes an expected_version, so we must fetch, mutate a copy, validate it, and
+// send the whole payload back.
 //
 // pinnedVersion == 0  -> picker regime: use the freshly fetched version and retry
 //
-//	once on 409. Safe because the change is one discrete
+//	once on a race (isRace). Safe because the change is one discrete
 //	value the user picked moments ago.
 //
 // pinnedVersion != 0  -> free-text regime: use the pinned version and do NOT
@@ -289,15 +293,19 @@ func (b *Bot) applyEdit(ctx context.Context, token, taskID string, pinnedVersion
 		if !ok {
 			return task.Task{}, errTaskGone
 		}
+		if t.Unreadable {
+			return task.Task{}, &APIError{Status: http.StatusBadRequest, Msg: msgUnreadable}
+		}
 		content := t.Content
 		patch(&content)
-		version := t.Meta.Version
-		if pinnedVersion != 0 {
-			version = pinnedVersion
+		if err := task.Validate(content); err != nil {
+			return task.Task{}, &APIError{Status: http.StatusBadRequest, Msg: err.Error()}
 		}
-		updated, err := b.api.Update(ctx, token, []task.UpdateOp{{
-			ID: taskID, Content: content, ExpectedVersion: version,
-		}})
+		edited := task.Edited(t, content, b.now())
+		if pinnedVersion != 0 {
+			edited.Meta.Version = pinnedVersion
+		}
+		updated, err := b.api.Write(ctx, token, wire.WriteRequest{Update: []wire.Update{task.ToUpdate(edited)}})
 		if err != nil {
 			return task.Task{}, err
 		}
@@ -311,11 +319,17 @@ func (b *Bot) applyEdit(ctx context.Context, token, taskID string, pinnedVersion
 	if err == nil || pinnedVersion != 0 {
 		return t, err
 	}
-	var ae *APIError
-	if errors.As(err, &ae) && ae.Status == http.StatusConflict {
+	if isRace(err) {
 		return attempt() // one retry against fresh state
 	}
 	return t, err
+}
+
+// isRace reports a write that met a changed server: a 409, or a 404 because something
+// the request named is gone. Both are answered by refetching.
+func isRace(err error) bool {
+	var ae *APIError
+	return errors.As(err, &ae) && (ae.Status == http.StatusConflict || ae.Status == http.StatusNotFound)
 }
 
 func (b *Bot) originOf(a Action) Origin {
@@ -396,12 +410,29 @@ func (b *Bot) ConfirmDelete(ctx context.Context, chatID, editMsgID int64, token 
 		DeleteConfirmText(t), DeleteConfirmKeyboard(a.TaskID, b.originOf(a)))
 }
 
+// DoDelete deletes the task and rewrites every list holding it (task.PlanDelete),
+// planned against a fresh fetch and re-planned once on a race.
 func (b *Bot) DoDelete(ctx context.Context, chatID, editMsgID int64, token string, a Action) error {
-	if err := b.api.Delete(ctx, token, a.TaskID); err != nil {
-		var ae *APIError
-		if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
-			return b.deliver(ctx, chatID, editMsgID, msgTaskGone, nil)
+	attempt := func() error {
+		tasks, err := b.api.Get(ctx, token)
+		if err != nil {
+			return err
 		}
+		t, ok := BuildIndex(tasks).Get(a.TaskID)
+		if !ok {
+			return errTaskGone
+		}
+		_, err = b.api.Write(ctx, token, task.PlanDelete(tasks, t, b.now()))
+		return err
+	}
+	err := attempt()
+	if isRace(err) {
+		err = attempt()
+	}
+	if errors.Is(err, errTaskGone) {
+		return b.deliver(ctx, chatID, editMsgID, msgTaskGone, nil)
+	}
+	if err != nil {
 		return b.fail(ctx, chatID, err)
 	}
 	return b.ShowList(ctx, chatID, editMsgID, token, a.Query, a.Page)
@@ -501,8 +532,7 @@ func (b *Bot) HandleReply(ctx context.Context, chatID, promptMsgID, replyMsgID i
 		_, sErr := b.s.Send(ctx, chatID, msgTaskGone, nil)
 		return sErr
 	}
-	var ae *APIError
-	if errors.As(err, &ae) && ae.Status == http.StatusConflict {
+	if isRace(err) {
 		return b.showConflict(ctx, chatID, token, a, value)
 	}
 	if err != nil {

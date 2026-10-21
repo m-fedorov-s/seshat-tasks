@@ -25,6 +25,7 @@ test "the fish completion mentions every subcommand" {
     const subcommands = [_][]const u8{
         "-a show",   "-a tui",  "-a add",         "-a update",
         "-a delete", "-a done", "-a completions", "-a init",
+        "-a check",
     };
     for (subcommands) |entry| {
         if (std.mem.indexOf(u8, fish_completions, entry) == null) {

@@ -3,9 +3,10 @@ const build_options = @import("build_options");
 const Config = @import("core/config.zig").Config;
 const Client = @import("api/client.zig").Client;
 const task = @import("core/task.zig");
-const types = @import("api/types.zig");
+const rules = @import("core/rules.zig");
 const formatter = @import("formatter.zig");
 const view = @import("core/view.zig");
+const display = @import("core/display.zig");
 const argparse = @import("core/args.zig");
 const edit = @import("core/edit.zig");
 const filterspec = @import("core/filterspec.zig");
@@ -126,15 +127,17 @@ fn run(init: std.process.Init) !void {
             reportResolveError(err, args[2]);
             return error.Reported;
         };
-        client.deleteTask(allocator, t.id) catch |err| return reportApiError(&client, err);
+        _ = try write(allocator, &client, try rules.planDelete(allocator, tasks, t, nowSeconds(init.io)));
     } else if (std.mem.eql(u8, cmd, "done")) {
         if (args.len < 3) {
             std.debug.print("Usage: seshat done <id>\n", .{});
             return error.Reported;
         }
-        try markDone(allocator, &client, args[2]);
+        try markDone(allocator, &client, args[2], nowSeconds(init.io));
     } else if (std.mem.eql(u8, cmd, "update")) {
         try runUpdate(allocator, init, &client, &out.interface, args[2..]);
+    } else if (std.mem.eql(u8, cmd, "check")) {
+        try runCheck(allocator, &client, &out.interface, args[2..]);
     } else if (std.mem.eql(u8, cmd, "help")) {
         return usage();
     } else {
@@ -242,6 +245,7 @@ fn runShow(
 
     const filters = view.Filters{
         .roots_only = !parsed.getBool("flat"),
+        .unreachable_on_top = true,
         .tags = fs.tags,
         .statuses = status_list.items,
         .overdue = fs.overdue,
@@ -453,27 +457,77 @@ fn reportResolveError(err: view.ResolveError, id_prefix: []const u8) void {
     }
 }
 
-// markDone fetches fresh, resolves the id prefix, flips status to done, sends a
-// batch update with the current version. A conflict is reported plainly.
-fn markDone(allocator: std.mem.Allocator, client: *Client, id_prefix: []const u8) !void {
+// write sends one request and returns the tasks it created and then updated.
+fn write(allocator: std.mem.Allocator, client: *Client, w: rules.Write) ![]task.Task {
+    const result = client.writeTasks(allocator, w) catch |err| return reportApiError(client, err);
+    switch (result) {
+        .ok => |tasks| return tasks,
+        // The CLI refetched just before planning, so either is a genuine race with another
+        // writer, and the fresh tasks a 409 carries give the user nothing to act on here.
+        .conflict, .not_found => {
+            std.debug.print("Conflict: task changed on the server. Re-run after a fresh `show`.\n", .{});
+            return error.Reported;
+        },
+    }
+}
+
+// `check`: one line per problem of schema/SCHEMA.md's Forest table, and exit 1 if there
+// was any. It changes nothing.
+fn runCheck(allocator: std.mem.Allocator, client: *Client, out: *std.Io.Writer, argv: []const []const u8) !void {
+    if (argv.len != 0) {
+        std.debug.print("Usage: seshat check\n", .{});
+        return error.Reported;
+    }
+    const tasks = client.fetchTasks(allocator) catch |err| return reportApiError(client, err);
+    var idx = try view.Index.build(allocator, tasks);
+    defer idx.deinit();
+    var ids = std.ArrayList([]const u8).empty;
+    defer ids.deinit(allocator);
+    for (tasks) |t| try ids.append(allocator, t.id);
+    const handle_len = try view.minUniqueSuffixLen(allocator, ids.items);
+
+    const found = try rules.problems(allocator, tasks);
+    for (found) |p| printProblem(out, &idx, handle_len, p) catch |err| return stdoutErr(err);
+    out.flush() catch |err| return stdoutErr(err);
+    if (found.len > 0) return error.Reported;
+}
+
+// `<kind> #handle title`, and `-> #handle title` after it for a [parent, child] pair. An id
+// that names no task has no title; an unreadable task shows its raw payload instead.
+fn printProblem(out: *std.Io.Writer, idx: *const view.Index, handle_len: usize, p: rules.Problem) !void {
+    try out.writeAll(@tagName(p.kind));
+    for (p.ids, 0..) |id, i| {
+        var buf: [64]u8 = undefined;
+        try out.print("{s} {s}", .{ if (i > 0) " ->" else "", display.handleText(&buf, id, handle_len) });
+        const t = idx.by_id.get(id) orelse continue;
+        try out.print(" {s}", .{t.unreadable orelse display.title(t)});
+    }
+    try out.writeAll("\n");
+}
+
+fn refuseUnreadable(t: task.Task) !void {
+    if (t.unreadable == null) return;
+    std.debug.print("Task #{s} is unreadable: it can only be deleted.\n", .{t.id});
+    return error.Reported;
+}
+
+// markDone fetches fresh, resolves the id prefix, flips status to done, and writes the
+// task back over the version it read.
+fn markDone(allocator: std.mem.Allocator, client: *Client, id_prefix: []const u8, now: i64) !void {
     const tasks = client.fetchTasks(allocator) catch |err| return reportApiError(client, err);
     const t = view.resolve(tasks, id_prefix) catch |err| {
         reportResolveError(err, id_prefix);
         return error.Reported;
     };
+    try refuseUnreadable(t);
     var content = t.content;
     content.status = .done;
-    const ops = [_]types.UpdateOp{.{ .id = t.id, .content = content, .expected_version = t.meta.version }};
-    const result = client.updateTasks(allocator, &ops) catch |err| return reportApiError(client, err);
-    switch (result) {
-        // The CLI refetched immediately above, so a conflict here means a genuine race
-        // with another writer; it has nothing useful to do with the fresh tasks.
-        .conflict => {
-            std.debug.print("Conflict: task changed on the server. Re-run after a fresh `show`.\n", .{});
-            return error.Reported;
-        },
-        .ok => {},
-    }
+    edit.validate(content) catch |err| {
+        std.debug.print("Invalid task: {s}\n", .{@errorName(err)});
+        return error.Reported;
+    };
+    const one = [_]task.Task{rules.edited(t, content, now)};
+    _ = try write(allocator, client, .{ .update = &one });
 }
 
 fn runAdd(
@@ -514,10 +568,13 @@ fn runAdd(
         return;
     }
 
-    const created = client.addTask(allocator, new_content, null) catch |err| return reportApiError(client, err);
-    if (parsed.getBool("verbose")) {
-        const one = [_]task.Task{created};
-        try renderOne(allocator, init, out, client, &one, created, .compact, now);
+    var bytes: [16]u8 = undefined;
+    init.io.random(&bytes);
+    const id = rules.encodeId(bytes);
+    const one = [_]task.Task{rules.created(&id, new_content, now)};
+    const created = try write(allocator, client, .{ .create = &one });
+    if (parsed.getBool("verbose") and created.len > 0) {
+        try renderOne(allocator, init, out, client, created, created[0], .compact, now);
     }
 }
 
@@ -555,6 +612,7 @@ fn runUpdate(
         reportResolveError(err, id);
         return error.Reported;
     };
+    try refuseUnreadable(t);
 
     const new_content = edit.applyPatch(t.content, patch);
     edit.validate(new_content) catch |err| {
@@ -568,17 +626,8 @@ fn runUpdate(
         return;
     }
 
-    const ops = [_]types.UpdateOp{.{ .id = t.id, .content = new_content, .expected_version = t.meta.version }};
-    const result = client.updateTasks(allocator, &ops) catch |err| return reportApiError(client, err);
-    const updated = switch (result) {
-        // As in markDone: this process refetched a moment ago, so the fresh tasks the 409
-        // carries add nothing the user can act on here. The TUI is the caller that uses them.
-        .conflict => {
-            std.debug.print("Conflict: task changed on the server. Re-run after a fresh `show`.\n", .{});
-            return error.Reported;
-        },
-        .ok => |tasks_out| tasks_out,
-    };
+    const one = [_]task.Task{rules.edited(t, new_content, now)};
+    const updated = try write(allocator, client, .{ .update = &one });
 
     if (parsed.getBool("verbose") and updated.len > 0) {
         try renderOne(allocator, init, out, client, updated, updated[0], .compact, now);
@@ -614,6 +663,7 @@ fn usage() void {
         \\                      --verbose   print the resulting task on success
         \\  delete <id>       Delete a task (accepts an id tail / #handle, e.g. delete a1b2)
         \\  done <id>         Mark a task done (accepts an id tail / #handle, e.g. done a1b2)
+        \\  check             Report broken tasks and structure; exits 1 if it printed any
         \\  completions <shell> Print shell completions (fish|bash|zsh)
         \\  init fish           Print the fish prompt-hook file to stdout
         \\  --version         Print the client version and exit
@@ -632,6 +682,8 @@ test {
     _ = @import("core/config.zig");
     _ = @import("core/edit.zig");
     _ = @import("core/filterspec.zig");
+    _ = @import("core/rules.zig");
+    _ = @import("core/task.zig");
     _ = @import("api/client.zig");
     _ = @import("tui/ledger.zig");
     _ = @import("tui/editors.zig");
@@ -666,6 +718,7 @@ const src_files = [_]struct { name: []const u8, text: []const u8 }{
     .{ .name = "core/display.zig", .text = @embedFile("core/display.zig") },
     .{ .name = "core/edit.zig", .text = @embedFile("core/edit.zig") },
     .{ .name = "core/filterspec.zig", .text = @embedFile("core/filterspec.zig") },
+    .{ .name = "core/rules.zig", .text = @embedFile("core/rules.zig") },
     .{ .name = "core/task.zig", .text = @embedFile("core/task.zig") },
     .{ .name = "core/view.zig", .text = @embedFile("core/view.zig") },
     .{ .name = "tui/app.zig", .text = @embedFile("tui/app.zig") },

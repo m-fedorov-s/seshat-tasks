@@ -1,7 +1,9 @@
 const std = @import("std");
 const Config = @import("../core/config.zig").Config;
 const types = @import("types.zig");
-const Task = @import("../core/task.zig").Task;
+const taskmod = @import("../core/task.zig");
+const Task = taskmod.Task;
+const rules = @import("../core/rules.zig");
 
 // ApiError is a non-2xx response recorded on the Client instead of printed. A long-lived
 // caller (the TUI) runs inside an alt-screen where a stray stderr write corrupts the
@@ -16,12 +18,12 @@ pub const ApiError = struct {
     message: []const u8,
 };
 
-// The outcome of an optimistic-concurrency batch update. A 409 is not an error: the
-// server hands back the fresh tasks it rejected the write against, which is precisely
-// what a caller needs to reconcile.
-pub const UpdateResult = union(enum) {
+// The outcome of a write. A 409 and a 404 are not errors: the server hands back the fresh
+// tasks a 409 was rejected against, and a 404 says something the request named is gone.
+pub const WriteResult = union(enum) {
     ok: []Task,
     conflict: []Task,
+    not_found,
 };
 
 // Zig 0.16's std.http.Client has no timeout, and neither does the socket layer under it
@@ -228,35 +230,20 @@ pub const Client = struct {
         const res = try self.request(alloc, .GET, "/api/tasks/get", null);
         defer alloc.free(res.body);
         if (res.status != .ok) return self.fail(res.status, res.body);
-        return parseGet(alloc, res.body);
+        return parseTasks(alloc, res.body);
     }
 
-    pub fn addTask(self: *Client, alloc: std.mem.Allocator, content: types.Content, parent_id: ?[]const u8) !Task {
-        const payload = types.AddRequest{ .content = content, .parent_id = parent_id };
-        const res = try self.postJson(alloc, "/api/tasks/add", payload, &.{ .ok, .created });
+    // writeTasks sends one atomic write. A 409 comes back as `.conflict` carrying the
+    // server's fresh tasks and a 404 as `.not_found`, NOT as errors.
+    pub fn writeTasks(self: *Client, alloc: std.mem.Allocator, w: rules.Write) !WriteResult {
+        const res = try self.postJson(alloc, "/api/tasks/write", try writeRequest(alloc, w), write_statuses);
         defer alloc.free(res.body);
-        return parseAdd(alloc, res.body);
+        return writeResultFrom(alloc, res.status, res.body);
     }
 
-    // updateTasks sends an atomic batch with per-task expected_version. A 409 comes back
-    // as `.conflict` carrying the server's fresh tasks, NOT as an error — see
-    // types.ConflictResponse.
-    pub fn updateTasks(self: *Client, alloc: std.mem.Allocator, updates: []const types.UpdateOp) !UpdateResult {
-        const payload = types.UpdateRequest{ .updates = updates };
-        const res = try self.postJson(alloc, "/api/tasks/update", payload, update_statuses);
-        defer alloc.free(res.body);
-        return updateResultFrom(alloc, res.status, res.body);
-    }
-
-    // The statuses updateTasks accepts. 409 is in here on purpose — it is an outcome, not
-    // a failure — and dropping it would silently route every conflict through fail().
-    const update_statuses: []const std.http.Status = &.{ .ok, .conflict };
-
-    pub fn deleteTask(self: *Client, alloc: std.mem.Allocator, id: []const u8) !void {
-        const payload = types.DeleteRequest{ .id = id };
-        const res = try self.postJson(alloc, "/api/tasks/delete", payload, &.{ .ok, .no_content });
-        alloc.free(res.body);
-    }
+    // The statuses writeTasks accepts. 409 and 404 are in here on purpose — they are
+    // outcomes, not failures — and dropping one would route it through fail().
+    const write_statuses: []const std.http.Status = &.{ .ok, .conflict, .not_found };
 
     // Returns the status + body for any status in ok_statuses; anything else goes to fail().
     fn postJson(
@@ -297,35 +284,34 @@ pub const Client = struct {
 // the request functions — that would make the invariant untestable again.
 // ---------------------------------------------------------------------------------------
 
-// parseGet: GET /api/tasks/get -> the task forest.
-fn parseGet(alloc: std.mem.Allocator, body: []const u8) ![]Task {
-    const parsed = try std.json.parseFromSliceLeaky(types.GetResponse, alloc, body, .{
+// parseTasks: a `{state_version, tasks}` body (get, and a write's 200) -> the tasks.
+fn parseTasks(alloc: std.mem.Allocator, body: []const u8) ![]Task {
+    const parsed = try std.json.parseFromSliceLeaky(types.TasksResponse, alloc, body, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     });
-    return parsed.tasks;
+    return decodeAll(alloc, parsed.tasks);
 }
 
-// parseAdd: POST /api/tasks/add -> the created task the server echoed back.
-fn parseAdd(alloc: std.mem.Allocator, body: []const u8) !Task {
-    const parsed = try std.json.parseFromSliceLeaky(types.AddResponse, alloc, body, .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
-    });
-    return parsed.task;
+// decodeAll decodes each payload on its own, so one bad payload is one unreadable task.
+// The envelope is strict: a task without an id, a version or a payload fails them all.
+fn decodeAll(alloc: std.mem.Allocator, wire: []const types.WireTask) ![]Task {
+    const out = try alloc.alloc(Task, wire.len);
+    for (wire, out) |w, *t| {
+        if (w.id.len == 0 or w.version == 0 or w.payload.len == 0) return error.BadEnvelope;
+        t.* = try taskmod.fromWire(alloc, w.id, w.version, w.payload);
+    }
+    return out;
 }
 
-// updateResultFrom turns a (status, body) pair into an UpdateResult. Split out of
-// updateTasks purely so the 409 branch is reachable from a unit test — the CLI refetches
-// immediately before every update, so no CLI invocation can produce a conflict, and the
-// TUI (Tasks 18-19) is the first caller that will.
-fn updateResultFrom(alloc: std.mem.Allocator, status: std.http.Status, body: []const u8) !UpdateResult {
-    if (status == .conflict) return .{ .conflict = try parseConflict(alloc, body) };
-    const parsed = try std.json.parseFromSliceLeaky(types.UpdateResponse, alloc, body, .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
-    });
-    return .{ .ok = parsed.tasks };
+// writeResultFrom turns a (status, body) pair into a WriteResult. Split out of writeTasks
+// purely so the 409 and 404 branches are reachable from a unit test.
+fn writeResultFrom(alloc: std.mem.Allocator, status: std.http.Status, body: []const u8) !WriteResult {
+    return switch (status) {
+        .conflict => .{ .conflict = try parseConflict(alloc, body) },
+        .not_found => .not_found,
+        else => .{ .ok = try parseTasks(alloc, body) },
+    };
 }
 
 // parseConflict pulls the server's fresh tasks out of a 409 body. A body that is not a
@@ -340,7 +326,22 @@ pub fn parseConflict(alloc: std.mem.Allocator, body: []const u8) ![]Task {
         error.OutOfMemory => return err,
         else => return &.{},
     };
-    return parsed.conflicts;
+    return decodeAll(alloc, parsed.conflicts) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return &.{},
+    };
+}
+
+// writeRequest is the wire form of `w`: each created and updated task's payload encoded,
+// and each update's and delete's `meta.version` as its expected version.
+fn writeRequest(alloc: std.mem.Allocator, w: rules.Write) !types.WriteRequest {
+    const create = try alloc.alloc(types.CreateOp, w.create.len);
+    for (w.create, create) |t, *op| op.* = .{ .id = t.id, .payload = try taskmod.encodePayload(alloc, t) };
+    const update = try alloc.alloc(types.UpdateOp, w.update.len);
+    for (w.update, update) |t, *op| op.* = .{ .id = t.id, .expected_version = t.meta.version, .payload = try taskmod.encodePayload(alloc, t) };
+    const delete = try alloc.alloc(types.DeleteOp, w.delete.len);
+    for (w.delete, delete) |t, *op| op.* = .{ .id = t.id, .expected_version = t.meta.version };
+    return .{ .create = create, .update = update, .delete = delete };
 }
 
 // parseServerError extracts the message from the server's `{"error": "..."}` body.
@@ -407,7 +408,7 @@ test "parseConflict extracts the fresh tasks from a 409 body" {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const body =
-        \\{"conflicts":[{"id":"abc","content":{"title":"t","status":"todo","priority":"none","child_ids":[],"tags":[]},"meta":{"created_at":1,"updated_at":2,"version":9}}]}
+        \\{"conflicts":[{"id":"abc","version":9,"payload":"{\"title\":\"t\"}"}]}
     ;
     const tasks = try parseConflict(arena.allocator(), body);
     try std.testing.expectEqual(@as(usize, 1), tasks.len);
@@ -415,15 +416,15 @@ test "parseConflict extracts the fresh tasks from a 409 body" {
     try std.testing.expectEqual(@as(u64, 9), tasks[0].meta.version);
 }
 
-// The fixture above is hand-written. This one is a VERBATIM capture of a real dev-server
-// response (POST /api/tasks/update with a stale expected_version), so ConflictResponse is
-// checked against the server's actual wire shape rather than against our guess at it.
+// The fixture above is hand-written. This one is byte for byte what the server writes for a
+// 409 (wire.Conflicts through json.Encoder, the payload from task.EncodePayload), so
+// ConflictResponse is checked against the server's actual wire shape rather than our guess.
 test "parseConflict handles a real server 409 body" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const body =
-        \\{"conflicts":[{"id":"01KYZE7W631M7R58PDM356968X","content":{"title":"Buy birthday gift for Sam","description":"He likes hiking gear","status":"todo","priority":"medium","child_ids":[],"tags":["home","shopping"],"due_at":1786132437,"scheduled_at":1785700437},"meta":{"created_at":1785614037,"updated_at":1785614037,"completed_at":null,"version":1}}]}
+        \\{"conflicts":[{"id":"01KYZE7W631M7R58PDM356968X","version":1,"payload":"{\"title\":\"Buy birthday gift for Sam\",\"description\":\"He likes hiking gear\",\"status\":\"todo\",\"priority\":\"medium\",\"child_ids\":[],\"tags\":[\"home\",\"shopping\"],\"due_at\":1786132437,\"scheduled_at\":1785700437,\"created_at\":1785614037,\"updated_at\":1785614037,\"completed_at\":null}"}]}
     ;
     const tasks = try parseConflict(arena.allocator(), body);
     try std.testing.expectEqual(@as(usize, 1), tasks.len);
@@ -463,7 +464,7 @@ test "parseConflict tasks do NOT alias the response body" {
 // If you add a parse that returns tasks, add a test here too.
 
 const alias_task_json =
-    \\{"id":"01ID","content":{"title":"keep me","description":"and me","status":"todo","priority":"none","child_ids":["kid"],"tags":["tag1"]},"meta":{"created_at":1,"updated_at":2,"version":9}}
+    \\{"id":"01ID","version":9,"payload":"{\"title\":\"keep me\",\"description\":\"and me\",\"child_ids\":[\"kid\"],\"tags\":[\"tag1\"]}"}
 ;
 
 // Every string on the task, not just the id — .alloc_if_needed aliases all of them.
@@ -486,31 +487,14 @@ test "fetched tasks do NOT alias the response body" {
         "{{\"state_version\":3,\"tasks\":[{s}]}}",
         .{alias_task_json},
     );
-    const tasks = try parseGet(arena.allocator(), body);
+    const tasks = try parseTasks(arena.allocator(), body);
     body_arena.deinit(); // the body is GONE
 
     try std.testing.expectEqual(@as(usize, 1), tasks.len);
     try expectOutlivedBody(tasks[0]);
 }
 
-test "the added task does NOT alias the response body" {
-    const a = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-
-    var body_arena = std.heap.ArenaAllocator.init(a);
-    const body = try std.fmt.allocPrint(
-        body_arena.allocator(),
-        "{{\"state_version\":3,\"task\":{s}}}",
-        .{alias_task_json},
-    );
-    const created = try parseAdd(arena.allocator(), body);
-    body_arena.deinit(); // the body is GONE
-
-    try expectOutlivedBody(created);
-}
-
-test "updateResultFrom .ok tasks do NOT alias the response body" {
+test "writeResultFrom .ok tasks do NOT alias the response body" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -521,10 +505,45 @@ test "updateResultFrom .ok tasks do NOT alias the response body" {
         "{{\"state_version\":3,\"tasks\":[{s}]}}",
         .{alias_task_json},
     );
-    const res = try updateResultFrom(arena.allocator(), .ok, body);
+    const res = try writeResultFrom(arena.allocator(), .ok, body);
     body_arena.deinit(); // the body is GONE
 
     try expectOutlivedBody(res.ok[0]);
+}
+
+test "an unreadable task's raw payload does NOT alias the response body" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    var body_arena = std.heap.ArenaAllocator.init(a);
+    const body = try body_arena.allocator().dupe(u8,
+        \\{"state_version":1,"tasks":[{"id":"01ID","version":2,"payload":"not json"}]}
+    );
+    const tasks = try parseTasks(arena.allocator(), body);
+    body_arena.deinit(); // the body is GONE
+
+    try std.testing.expectEqualStrings("01ID", tasks[0].id);
+    try std.testing.expectEqualStrings("not json", tasks[0].unreadable.?);
+}
+
+test "parseTasks refuses a malformed envelope, the old task shape included" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const bodies = [_][]const u8{
+        \\{"tasks":[{"id":"a","payload":"{}"}]}
+        ,
+        \\{"tasks":[{"id":"a","version":0,"payload":"{}"}]}
+        ,
+        \\{"tasks":[{"id":"a","version":1,"payload":""}]}
+        ,
+        \\{"tasks":[{"id":"","version":1,"payload":"{}"}]}
+        ,
+        \\{"tasks":[{"id":"a","content":{"title":"t"},"meta":{"version":1}}]}
+    };
+    for (bodies) |body| {
+        if (parseTasks(arena.allocator(), body)) |_| return error.TestUnexpectedSuccess else |_| {}
+    }
 }
 
 test "parseConflict returns an empty slice for an unparseable body" {
@@ -559,18 +578,18 @@ test "recordError falls back to a default message for an unparseable body" {
     try std.testing.expect(c.lastError().?.message.len > 0);
 }
 
-// updateTasks' 409 branch: a conflict must come back as DATA carrying the server's fresh
+// writeTasks' 409 branch: a conflict must come back as DATA carrying the server's fresh
 // tasks, never as an error. This is the TUI's whole conflict path.
-test "updateResultFrom maps a 409 to .conflict with the server's fresh tasks" {
+test "writeResultFrom maps a 409 to .conflict with the server's fresh tasks" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const body =
-        \\{"conflicts":[{"id":"abc","content":{"title":"theirs","status":"todo","priority":"none","child_ids":[],"tags":[]},"meta":{"created_at":1,"updated_at":2,"version":9}}]}
+        \\{"conflicts":[{"id":"abc","version":9,"payload":"{\"title\":\"theirs\"}"}]}
     ;
-    const res = try updateResultFrom(arena.allocator(), .conflict, body);
+    const res = try writeResultFrom(arena.allocator(), .conflict, body);
     switch (res) {
-        .ok => return error.TestExpectedConflict,
+        .ok, .not_found => return error.TestExpectedConflict,
         .conflict => |tasks| {
             try std.testing.expectEqual(@as(usize, 1), tasks.len);
             try std.testing.expectEqualStrings("theirs", tasks[0].content.title);
@@ -579,16 +598,23 @@ test "updateResultFrom maps a 409 to .conflict with the server's fresh tasks" {
     }
 }
 
-test "updateResultFrom maps a 200 to .ok with the echoed tasks" {
+test "writeResultFrom maps a 404 to .not_found" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const res = try writeResultFrom(arena.allocator(), .not_found, "{\"error\":\"not found\"}");
+    try std.testing.expect(res == .not_found);
+}
+
+test "writeResultFrom maps a 200 to .ok with the echoed tasks" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const body =
-        \\{"state_version":7,"tasks":[{"id":"abc","content":{"title":"mine","status":"done","priority":"none","child_ids":[],"tags":[]},"meta":{"created_at":1,"updated_at":2,"version":3}}]}
+        \\{"state_version":7,"tasks":[{"id":"abc","version":3,"payload":"{\"title\":\"mine\",\"status\":\"done\"}"}]}
     ;
-    const res = try updateResultFrom(arena.allocator(), .ok, body);
+    const res = try writeResultFrom(arena.allocator(), .ok, body);
     switch (res) {
-        .conflict => return error.TestUnexpectedConflict,
+        .conflict, .not_found => return error.TestUnexpectedConflict,
         .ok => |tasks| {
             try std.testing.expectEqual(@as(usize, 1), tasks.len);
             try std.testing.expectEqualStrings("mine", tasks[0].content.title);
@@ -598,22 +624,39 @@ test "updateResultFrom maps a 200 to .ok with the echoed tasks" {
 
 // A conflict whose body we cannot parse is still a conflict — it must not degrade into
 // `.ok` (which would let the caller believe the write landed).
-test "updateResultFrom still reports .conflict when the 409 body is unparseable" {
+test "writeResultFrom still reports .conflict when the 409 body is unparseable" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const res = try updateResultFrom(arena.allocator(), .conflict, "<html>");
+    const res = try writeResultFrom(arena.allocator(), .conflict, "<html>");
     try std.testing.expectEqual(@as(usize, 0), res.conflict.len);
 }
 
-// Guards the ok_statuses list itself: drop .conflict and every 409 would be routed
-// through fail() as a generic server error, never reaching updateResultFrom.
-test "updateTasks accepts 409 as an outcome rather than an error" {
-    var saw_conflict = false;
-    for (Client.update_statuses) |s| {
-        if (s == .conflict) saw_conflict = true;
+// Guards the status list itself: drop .conflict or .not_found and it would be routed
+// through fail() as a generic server error, never reaching writeResultFrom.
+test "writeTasks accepts 409 and 404 as outcomes rather than errors" {
+    var seen: usize = 0;
+    for (Client.write_statuses) |s| {
+        if (s == .conflict or s == .not_found) seen += 1;
     }
-    try std.testing.expect(saw_conflict);
+    try std.testing.expectEqual(@as(usize, 2), seen);
+}
+
+test "writeRequest encodes each payload and each expected version" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c = Task{ .id = "C", .content = .{ .title = "new" }, .meta = .{ .created_at = 5, .updated_at = 5 } };
+    const u = Task{ .id = "U", .content = .{ .title = "edited" }, .meta = .{ .version = 3 } };
+    const d = Task{ .id = "D", .content = .{ .title = "gone" }, .meta = .{ .version = 5 } };
+    const req = try writeRequest(a, .{ .create = &.{c}, .update = &.{u}, .delete = &.{d} });
+
+    var out: std.Io.Writer.Allocating = .init(a);
+    var w = std.json.Stringify{ .writer = &out.writer, .options = .{} };
+    try w.write(req);
+    try std.testing.expectEqualStrings(
+        \\{"create":[{"id":"C","payload":"{\"title\":\"new\",\"description\":\"\",\"status\":\"todo\",\"priority\":\"none\",\"child_ids\":[],\"tags\":[],\"due_at\":null,\"scheduled_at\":null,\"created_at\":5,\"updated_at\":5,\"completed_at\":null}"}],"update":[{"id":"U","expected_version":3,"payload":"{\"title\":\"edited\",\"description\":\"\",\"status\":\"todo\",\"priority\":\"none\",\"child_ids\":[],\"tags\":[],\"due_at\":null,\"scheduled_at\":null,\"created_at\":0,\"updated_at\":0,\"completed_at\":null}"}],"delete":[{"id":"D","expected_version":5}]}
+    , out.written());
 }
 
 // Both halves run under std.testing.allocator, so a leaked first message or a leaked

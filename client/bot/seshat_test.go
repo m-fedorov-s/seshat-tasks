@@ -7,22 +7,19 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"seshat/internal/task"
+	"seshat/internal/wire"
 )
 
-func TestGetSendsBareAuthHeaderAndDecodes(t *testing.T) {
+func TestGetSendsBareAuthHeaderAndDecodesEachPayload(t *testing.T) {
 	var gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		if r.URL.Path != "/api/tasks/get" {
 			t.Errorf("path = %q", r.URL.Path)
 		}
-		json.NewEncoder(w).Encode(map[string]any{
-			"state_version": 7,
-			"tasks": []task.Task{
-				{ID: "a", Content: task.Content{Title: "one", Status: task.StatusTodo}},
-			},
-		})
+		json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 7, Tasks: []wire.Task{
+			{ID: "a", Version: 2, Payload: `{"title":"one"}`},
+		}})
 	}))
 	defer srv.Close()
 
@@ -34,60 +31,47 @@ func TestGetSendsBareAuthHeaderAndDecodes(t *testing.T) {
 	if gotAuth != "sekrit" {
 		t.Errorf("Authorization = %q, want %q", gotAuth, "sekrit")
 	}
-	if len(got) != 1 || got[0].ID != "a" {
+	if len(got) != 1 || got[0].Content.Title != "one" || got[0].Meta.Version != 2 || got[0].Unreadable {
 		t.Fatalf("decoded %+v", got)
 	}
 }
 
-func TestAddReturnsServerTask(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req task.AddRequest
-		json.NewDecoder(r.Body).Decode(&req)
-		if req.Content.Title != "new" {
-			t.Errorf("title = %q", req.Content.Title)
+func TestGetRefusesAMalformedEnvelope(t *testing.T) {
+	for _, bad := range []wire.Task{
+		{ID: "", Version: 1, Payload: "{}"},
+		{ID: "a", Version: 0, Payload: "{}"},
+		{ID: "a", Version: 1, Payload: ""},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 1, Tasks: []wire.Task{bad}})
+		}))
+		if _, err := NewClient(srv.URL).Get(context.Background(), "s"); err == nil {
+			t.Errorf("%+v was accepted", bad)
 		}
-		if req.ParentID != nil {
-			t.Error("v1 never sets parent_id")
-		}
-		json.NewEncoder(w).Encode(map[string]any{
-			"state_version": 1,
-			"task":          task.Task{ID: "z", Content: req.Content, Meta: task.Meta{Version: 1}},
-		})
-	}))
-	defer srv.Close()
-
-	got, err := NewClient(srv.URL).Add(context.Background(), "s",
-		task.AddRequest{Content: task.Content{Title: "new", Status: task.StatusTodo, Priority: task.PriorityNone}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.ID != "z" || got.Meta.Version != 1 {
-		t.Fatalf("got %+v", got)
+		srv.Close()
 	}
 }
 
-func TestUpdateSendsOpsAndDecodesTasks(t *testing.T) {
+func TestWriteSendsTheRequestAndDecodesTasks(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Updates []task.UpdateOp `json:"updates"`
+		if r.URL.Path != "/api/tasks/write" {
+			t.Errorf("path = %q", r.URL.Path)
 		}
-		json.NewDecoder(r.Body).Decode(&body)
-		if len(body.Updates) != 1 || body.Updates[0].ExpectedVersion != 4 {
-			t.Errorf("ops = %+v", body.Updates)
+		var req wire.WriteRequest
+		json.NewDecoder(r.Body).Decode(&req)
+		if len(req.Update) != 1 || req.Update[0].ExpectedVersion != 4 {
+			t.Errorf("request = %+v", req)
 		}
-		json.NewEncoder(w).Encode(map[string]any{
-			"state_version": 9,
-			"tasks":         []task.Task{{ID: "a", Meta: task.Meta{Version: 5}}},
-		})
+		json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 9, Tasks: []wire.Task{{ID: "a", Version: 5, Payload: `{"title":"t"}`}}})
 	}))
 	defer srv.Close()
 
-	got, err := NewClient(srv.URL).Update(context.Background(), "s",
-		[]task.UpdateOp{{ID: "a", ExpectedVersion: 4}})
+	got, err := NewClient(srv.URL).Write(context.Background(), "s",
+		wire.WriteRequest{Update: []wire.Update{{ID: "a", ExpectedVersion: 4, Payload: `{"title":"t"}`}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0].Meta.Version != 5 {
+	if len(got) != 1 || got[0].Meta.Version != 5 || got[0].Content.Title != "t" {
 		t.Fatalf("got %+v", got)
 	}
 }
@@ -98,13 +82,12 @@ func TestErrorStatusMapping(t *testing.T) {
 		body   string
 		want   string // expected APIError.Msg
 	}{
-		{http.StatusBadRequest, `{"error":"title must be non-empty"}`, "title must be non-empty"},
+		{http.StatusBadRequest, `{"error":"empty payload"}`, "empty payload"},
 		{http.StatusForbidden, `{"error":"access denied"}`, "access denied"},
 		{http.StatusNotFound, `{"error":"not found"}`, "not found"},
 		{http.StatusTooManyRequests, `{"error":"rate limited"}`, "rate limited"},
-		{http.StatusUnprocessableEntity, `{"error":"cycle detected","invariant":"cycle"}`, "cycle detected"},
-		// 409 carries NO "error" key — handlers.go:102 writes {"conflicts":[...]}.
-		// The decoder must tolerate that and not report an empty message.
+		// A 409 carries NO "error" key, only {"conflicts":[...]}. The decoder must
+		// tolerate that and not report an empty message.
 		{http.StatusConflict, `{"conflicts":[{"id":"a"}]}`, "version conflict"},
 		// A truncated or empty body must not panic or produce "".
 		{http.StatusInternalServerError, ``, "server error"},
@@ -130,26 +113,6 @@ func TestErrorStatusMapping(t *testing.T) {
 		if ae.Msg != c.want {
 			t.Errorf("status %d: Msg = %q, want %q", c.status, ae.Msg, c.want)
 		}
-	}
-}
-
-func TestDeleteHitsEndpoint(t *testing.T) {
-	var gotID string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			ID string `json:"id"`
-		}
-		json.NewDecoder(r.Body).Decode(&body)
-		gotID = body.ID
-		json.NewEncoder(w).Encode(map[string]any{"state_version": 2, "deleted": body.ID})
-	}))
-	defer srv.Close()
-
-	if err := NewClient(srv.URL).Delete(context.Background(), "s", "abc"); err != nil {
-		t.Fatal(err)
-	}
-	if gotID != "abc" {
-		t.Errorf("deleted id = %q", gotID)
 	}
 }
 

@@ -1,52 +1,31 @@
-const task = @import("../core/task.zig");
+// The wire of schema/SCHEMA.md: a task as the server stores and serves it, and the bodies
+// of the task endpoints. Payloads are decoded by core/task.zig's fromWire.
 
-pub const Content = task.Content;
-pub const Task = task.Task;
-
-// GET /api/tasks/get response
-pub const GetResponse = struct {
-    state_version: u64,
-    tasks: []Task,
-};
-
-// POST /api/tasks/add request
-pub const AddRequest = struct {
-    content: Content,
-    parent_id: ?[]const u8 = null,
-    position: ?i64 = null,
-};
-
-// POST /api/tasks/update request (atomic batch)
-pub const UpdateOp = struct {
+pub const WireTask = struct {
     id: []const u8,
-    content: Content,
-    expected_version: u64,
-};
-pub const UpdateRequest = struct {
-    updates: []const UpdateOp,
+    version: u64,
+    payload: []const u8,
 };
 
-// POST /api/tasks/delete request
-pub const DeleteRequest = struct {
-    id: []const u8,
-};
-
-// POST /api/tasks/add response
-pub const AddResponse = struct {
+// GET /api/tasks/get, and the 200 of POST /api/tasks/write.
+pub const TasksResponse = struct {
     state_version: u64 = 0,
-    task: Task,
+    tasks: []WireTask,
 };
 
-// POST /api/tasks/update response
-pub const UpdateResponse = struct {
-    state_version: u64 = 0,
-    tasks: []Task,
-};
-
-// POST /api/tasks/update 409 response. The server's optimistic-concurrency failure
-// already carries the *fresh* server-side tasks (server/handlers.go: ConflictError ->
-// `{"conflicts": [Task, ...]}`), so a caller can resolve a conflict without refetching —
-// there is no single-task GET endpoint.
+// The 409 of POST /api/tasks/write: the stored tasks the request conflicted with, which
+// is how a caller reconciles without a refetch.
 pub const ConflictResponse = struct {
-    conflicts: []Task,
+    conflicts: []WireTask,
+};
+
+pub const CreateOp = struct { id: []const u8, payload: []const u8 };
+pub const UpdateOp = struct { id: []const u8, expected_version: u64, payload: []const u8 };
+pub const DeleteOp = struct { id: []const u8, expected_version: u64 };
+
+// POST /api/tasks/write: applied whole or not at all.
+pub const WriteRequest = struct {
+    create: []const CreateOp,
+    update: []const UpdateOp,
+    delete: []const DeleteOp,
 };

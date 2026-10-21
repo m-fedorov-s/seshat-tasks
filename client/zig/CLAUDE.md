@@ -59,7 +59,8 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
 ## Layout
 
 - `src/main.zig` — entry point + subcommand dispatch (`--version`, `completions <fish|bash|zsh>`,
-  `init fish`, `show`, `tui`, `add`, `update <id>`, `delete <id>`, `done <id>`, `help`).
+  `init fish`, `show`, `tui`, `add`, `update <id>`, `delete <id>`, `done <id>`, `check`, `help`).
+  `check` prints `rules.problems`, one line each, and exits 1 if there is any.
   `--version`, `completions` and `init` are all handled **before the config load** (they have to
   work on a machine with no config file and possibly no `$HOME`);
   `completions`/`init` print blobs embedded from `client/shell/` — see `src/shell.zig`. Uses the
@@ -81,7 +82,9 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   - **`add`/`update`** share one flag set (`edit.flag_specs`) and the flag→patch builder
     (`edit.patchFromArgs`): `runAdd`/`runUpdate` build an `edit.Patch`, apply it client-side
     (`edit.applyPatch` — `add` over a default `Content` seeded with the positional title; `update`
-    over the freshly-fetched task), `edit.validate` it, then add / optimistic-update via the server.
+    over the freshly-fetched task), `edit.validate` it, then write it: `add` under an id from
+    `rules.encodeId` over `io.random` bytes, `update` stamped by `rules.edited`. `done` is the same
+    update; `delete` sends `rules.planDelete`'s request. A 409 or a 404 prints the conflict message.
     Flags: `--title/--description/--status/--priority/--due/--scheduled/--tags`, plus `--dry-run`
     (render the result **detailed**, no write) and `--verbose` (render the server-returned task
     **compact**). `--tags a,b,c` is a wholesale set (`--tags ""` clears). `update` needs ≥1 edit
@@ -134,8 +137,9 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   by content. Two tests: every blob is non-empty, and the fish completion carries an
   `-a <subcommand>` entry for every subcommand (a drift alarm — the completions are hand-written).
 - `src/core/view.zig` — the pure view layer: `Index` (id→Task + which ids are referenced as
-  children, for root-ness), `Filters` + `select` (AND-combined `is_root`/tag/status/overdue),
-  sort `Strategy` + `rank` (completed sink, stable `created_at,id` tiebreak), the time-aware
+  children, for root-ness), `Filters` + `select` (AND-combined `is_root`/tag/status/overdue;
+  `unreachable_on_top`, set by `show` only, also keeps every task no root reaches),
+  sort `Strategy` + `rank` (unreadable last, completed sink, stable `created_at,id` tiebreak), the time-aware
   `urgency` score (which compares durations, so the UTC offset cancels and must not be threaded
   in), `resolve` (id **suffix/tail** → unique task), `minUniqueSuffixLen` (shortest unique tail
   length), and `limitRows` (`show --limit N`: caps the ranked top-level slice at N *rendered
@@ -150,14 +154,15 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   TUI. `Edit(T) = union(enum){ unchanged, set: T }` is the uniform per-field patch; `Patch` is one
   `Edit` per editable `Content` field (`DatePatch = Edit(?i64)`, `.set = null` clears; tags `.set`
   is a wholesale replace, empty = cleared); `applyPatch(base, patch)` is pure (carries `child_ids`
-  through — hierarchy is never patched here); `validate` (non-empty title). `parseDate(input, now,
-  kind, offset_minutes)` parses ISO dates/times — `YYYY-MM-DD` (date-only → **local end-of-day
+  through — hierarchy is never patched here); `validate` (rejects a blank title).
+  `parseDate(input, now, kind, offset_minutes)` parses ISO dates/times — `YYYY-MM-DD` (date-only → **local end-of-day
   for `.due`**, **local start-of-day for `.scheduled`**, stored as UTC), `YYYY-MM-DDTHH:MM`,
   `+Nd/+Nw/+Nm` (relative to the **local** day, `+Nm` clamps to month end), `none` → clear — via
   a hand-rolled `ymdToEpochDay` (std has no date parser; see `plans/todo.md`). `flag_specs` +
   `patchFromArgs` (takes `offset_minutes`) turn `ParsedArgs` into a `Patch` (`--tags` comma-split
   here; unknown status/priority/date → `BuildError`).
 - `src/core/display.zig` — shared presentation logic, no styling: `statusGlyph`, `priorityLabel`,
+  `title` (the placeholder for an unreadable task or a blank title),
   `truncate` (codepoint-safe, never splits a UTF-8 codepoint), `formatDate(buf, unix_seconds,
   offset_minutes)`, `handleText(buf, id, len)` (an unstyled `#<tail>`, lower-cased — the caller
   wraps it in dim), `dueWording(buf, due_at, now, completed, offset_minutes)` (a `DueWording`
@@ -197,21 +202,30 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   defaults to `"+00:00"`; malformed value is a hard startup error, not a silent fallback),
   `offset_minutes` (derived from `utc_offset`). `max_lines` was deleted (dead since the fish client
   was retired); `.ignore_unknown_fields = true` means an old config that still carries it loads fine.
-- `src/core/task.zig` — `Task = { id, content, meta }` matching `schema/SCHEMA.md`. `Status`/
-  `Priority` are string enums with an unknown-value `jsonParse` fallback.
-- `src/api/client.zig` — `Client`: fetch (plain GET) / add / update (batch) / delete over HTTP.
-  No cache (scope A) — every fetch hits the server. Written for a **long-lived caller**, not just
-  the one-shot CLI:
-  - **Caller-provided allocation.** `fetchTasks`/`addTask`/`updateTasks`/`deleteTask` all take an
-    explicit `alloc` used for the connection, the URL, the response body and the parse. Tasks are
-    parsed `.allocate = .alloc_always`, so they do **not** alias the response body (which *is*
-    freed before returning — every transient allocation has a matching `alloc.free`). What differs
-    is who reclaims: a TUI hands in a per-request arena and resets it; the CLI hands in the process
-    arena, whose `free` is a no-op, so nothing is actually returned until exit. That asymmetry is
-    why the non-aliasing invariant needs its own tests — under the CLI an aliased task string still
-    reads correctly forever. `parseGet`/`parseAdd`/`parseConflict`/`updateResultFrom` exist as
-    separate functions so each parse site can be tested against a body that has been freed; do not
-    inline them. Nothing is allocated from `self.allocator` except the recorded error.
+- `src/core/task.zig` — the in-memory `Task = { id, content, meta, unreadable }`: `meta.version`
+  comes from the envelope, the rest from the payload. `fromWire` decodes one payload by
+  `schema/SCHEMA.md`'s reading rules (an all-optional struct parsed with `.use_last`; a
+  decode error gives an unreadable task carrying its raw text), `encodePayload` writes one.
+  `Status`/`Priority` are string enums with an unknown-value `jsonParse` fallback.
+- `src/core/rules.zig` — the client-side rules the server does not enforce, pure: `encodeId`
+  (16 random bytes the caller supplies → the 26-character ULID text), `created`/`edited` (the
+  timestamp rules), `Write` + `planDelete`, `unreachableSet`, and `problems` (what `seshat
+  check` reports).
+- `src/api/client.zig` — `Client`: `fetchTasks` (plain GET) and `writeTasks` (one atomic write of a
+  `rules.Write`, its payloads encoded by `task.encodePayload`) over HTTP. Each payload is decoded on
+  its own (`task.fromWire`); the envelope is strict, so a task without an id, a version or a payload
+  fails the whole response with `error.BadEnvelope`. No cache (scope A) — every fetch hits the
+  server. Written for a **long-lived caller**, not just the one-shot CLI:
+  - **Caller-provided allocation.** `fetchTasks`/`writeTasks` both take an explicit `alloc` used for
+    the connection, the URL, the response body and the parse. Tasks are parsed `.allocate =
+    .alloc_always`, so they do **not** alias the response body (which *is* freed before returning —
+    every transient allocation has a matching `alloc.free`). What differs is who reclaims: a TUI
+    hands in a per-request arena and resets it; the CLI hands in the process arena, whose `free` is
+    a no-op, so nothing is actually returned until exit. That asymmetry is why the non-aliasing
+    invariant needs its own tests — under the CLI an aliased task string still reads correctly
+    forever. `parseTasks`/`parseConflict`/`writeResultFrom` exist as separate functions so each
+    parse site can be tested against a body that has been freed; do not inline them. Nothing is
+    allocated from `self.allocator` except the recorded error.
   - **Errors are data, not output.** A non-2xx response goes through `fail()`, which calls
     `recordError` and returns `error.ApiFailed`. Nothing is printed — inside an alt-screen TUI a
     stray stderr write corrupts the display. `lastError()` returns `?ApiError{code, message}`;
@@ -220,13 +234,14 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
     the per-request arena. `<message>` is the server's own `{"error": "..."}` text, falling back to
     `defaultMessage(code)` (429/413/403/404, else generic). `main.zig` prints
     `server error (<code>): <message>` itself via `reportApiError`, so CLI output is unchanged.
-  - **409 is an outcome, not an error.** `updateTasks` returns
-    `UpdateResult = union(enum){ ok: []Task, conflict: []Task }`. The server's conflict body already
-    carries the fresh tasks (`{"conflicts": [Task, …]}` — `types.ConflictResponse`), and there is
-    **no single-task GET endpoint**, so parsing it is the only way to reconcile without a full
-    refetch. `parseConflict` yields an empty slice for an unparseable body (OOM still propagates).
-    The status→result decision lives in the pure `updateResultFrom` so the 409 branch is unit
-    testable — no CLI invocation can reach it (the CLI refetches immediately before every update).
+  - **409 and 404 are outcomes, not errors.** `writeTasks` returns `WriteResult = union(enum){ ok:
+    []Task, conflict: []Task, not_found }`. The server's conflict body already carries the fresh
+    tasks (`{"conflicts": [task, …]}` — `types.ConflictResponse`), and there is **no single-task GET
+    endpoint**, so parsing it is the only way to reconcile without a full refetch. A 404 means
+    something the request named is gone: the CLI prints its conflict message, the TUI refetches.
+    `parseConflict` yields an empty slice for an unparseable body (OOM still propagates). The
+    status→result decision lives in the pure `writeResultFrom` so both branches are unit testable —
+    no CLI invocation can reach them (the CLI refetches immediately before every write).
   - **One chokepoint, and every request is deadlined.** `requestInner` is the only place in the
     whole client that constructs a `std.http.Client`; `request` wraps it in `deadlined`, which races
     it against `Io.sleep` inside an `Io.Select` and cancels the loser — the babysitter-task pattern
@@ -248,8 +263,8 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
     `test "every HTTP call site is deadlined"` is what keeps the chokepoint single. A
     `DeadlineExceeded` on a mutation is ambiguous — the request may have already reached and been
     applied by the server before the client gave up on it.
-- `src/api/types.zig` — API wire types (`GetResponse`, `AddRequest`, `UpdateOp`, `AddResponse`,
-  `UpdateResponse`, etc.).
+- `src/api/types.zig` — the wire of `schema/SCHEMA.md`: `WireTask` (`{id, version, payload}`),
+  `TasksResponse`, `ConflictResponse` and `WriteRequest`.
 - `src/tui/` — the interactive client (`seshat tui`). **Five files, split on one boundary:
   `ledger.zig`, `editors.zig` and `model.zig` never import vaxis and do no I/O; `render.zig` and
   `app.zig` own the terminal and make no product decisions.** That line is why a TUI is testable
@@ -347,7 +362,8 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   `render.drawPrompt` puts it right-aligned on the prompt's line. Both of those handlers keep
   the prompt open *on purpose* so the typo can be fixed in place; a message that never renders
   makes Enter look like a dead key.
-- `src/schema_test.zig` — round-trips the shared `schema/fixtures/` against `Task` (run by
+- `src/schema_test.zig` — decodes `schema/fixtures/payload/` and checks `rules.problems`
+  against `schema/fixtures/forest/` (run by
   `make schema-test` alongside the Go side).
 
 ## Zig 0.16 API notes (learned the hard way)

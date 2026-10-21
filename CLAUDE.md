@@ -30,13 +30,17 @@ directory under `/tmp`.
 ## Layout
 
 - The Go module root is the repo root (`go.mod` at top level) — it is not `server/`.
-- `internal/task/` — the wire types shared by the server and the Go bot. `State` and
+- `internal/wire/` — a task as the server stores and serves it (`{id, version, payload}`) and the
+  bodies of the task endpoints, shared by the server, the bot and `test/seed`. `State` and
   `CurrentDataFormatVersion` stay in `server/`: on-disk concerns, not part of the wire contract.
+- `internal/task/` — the client side of the task model, shared by the bot and `test/seed`: the
+  payload codec and the rules of `schema/SCHEMA.md`. The server must not import it; a server test
+  checks.
 - `server/` — the Go HTTP server (`package main`): per-user task stores in memory, persisted in
-  one bbolt file. Endpoints: `/api/tasks/{get,add,update,delete}` and
+  one bbolt file; it never reads a payload. Endpoints: `/api/tasks/{get,write}` and
   `/api/admin/users/{add,list,delete}`. Config keys, `SESHAT_*` variables, defaults: `README.md`.
-- `schema/` — the shared `Task` contract: `task.schema.json`, `SCHEMA.md`, golden `fixtures/`.
-  Enforced across server + client by `make schema-test`.
+- `schema/` — the shared task contract: `task.schema.json`, `SCHEMA.md`, golden `fixtures/`.
+  Both clients' halves run in `make schema-test`.
 - `client/zig/` — the canonical client (Zig 0.16): the `seshat` CLI and a full-screen TUI.
   Commands, flags and keys: `README.md`; internals and build gotchas: `client/zig/CLAUDE.md`.
 - `client/bot/` — a Go Telegram bot client (`package main`) over the same server API; `main.go`
@@ -46,7 +50,7 @@ directory under `/tmp`.
   completions, embedded in the client binary and printed by `seshat completions <shell>` /
   `seshat init fish`. See `client/shell/README.md`.
 - `test/` — the integration test (a real server + client), the shell tests (`test/shell/`), and
-  `test/seed`, which loads a legacy JSON task file through the API (also the migration tool).
+  `test/seed`, which imports an older server's `GET /api/tasks/get` body under fresh ids.
 - `dev/` — a throwaway local server + client environment (`make dev-server`, `make dev-seed`);
   see `dev/README.md`.
 - `docker/` — how the server is deployed: `Dockerfile.server` and `Dockerfile.bot` (build context
@@ -58,10 +62,12 @@ directory under `/tmp`.
 
 ## Task model
 
-A `Task` is `{ id (ULID), content, meta }`. `content` is user-editable: title, description,
-status, priority, tags, due and scheduled dates, and `child_ids` (ordered subtask ids — the
-hierarchy is a **forest**). `meta` is server-owned: timestamps and `version`. Fields, enums and
-invariants: `schema/SCHEMA.md`.
+A task on the wire is `{ id, version, payload }`: a random id the client chooses, a version the
+server sets, and a payload the server never reads. The payload is plaintext JSON for now: the
+user's fields (title, description, status, priority, tags, due and scheduled dates, and
+`child_ids`, ordered subtask ids) and the three timestamps. The clients do what the server no
+longer does: validation, timestamps and the tree edits, and nothing refuses a broken forest.
+Fields, reading and writing rules: `schema/SCHEMA.md`.
 
 ## Conventions
 
@@ -69,9 +75,9 @@ invariants: `schema/SCHEMA.md`.
 - Auth is a per-user opaque token in the `Authorization` header (no Bearer prefix); the admin
   token is a separate credential for `/api/admin/*` only. Auth runs before routing, so every
   response without a valid credential is a 403.
-- Do not conflate the version numbers: per-task `meta.version` (the optimistic-concurrency
+- Do not conflate the version numbers: per-task `version` (the optimistic-concurrency
   token), per-user `state_version` (the ETag, bumped per mutation) and the data file's
-  `format_version` (on-disk format generation; the server refuses to start on a higher one).
+  `format_version` (on-disk format generation; the server refuses to start on any other).
 - A new server `SESHAT_*` variable must also be added to the `unset` lines in
   `test/broken-pipe.sh` and `dev/run-server.sh`, or an exported value leaks into those servers.
 - Deployment defaults (bind, port, data file) live in the image `ENV`, never in the binary.

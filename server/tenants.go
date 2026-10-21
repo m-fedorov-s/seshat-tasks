@@ -17,7 +17,7 @@ import (
 	bolt "go.etcd.io/bbolt"
 	"golang.org/x/time/rate"
 
-	"seshat/internal/task"
+	"seshat/internal/wire"
 )
 
 // Bucket names and the meta key holding the on-disk format generation. One bbolt
@@ -125,8 +125,8 @@ type tenant struct {
 //
 // Lock order: the only two orders are Tenants.mu -> bbolt (Create, Delete) and
 // Store.mu -> bbolt (saveState). Nothing takes Tenants.mu inside a bbolt
-// transaction or inside a Store method, and load/rebuildIndex run before a Store
-// is published — so there is no cycle.
+// transaction or inside a Store method, and load runs before a Store is
+// published — so there is no cycle.
 //
 // Known cost, not a bug: Create/Delete hold the write lock across a bbolt commit
 // (two fdatasync), and Go's RWMutex blocks new readers while a writer waits, so a
@@ -207,6 +207,10 @@ func (t *Tenants) init() error {
 			// — it is corruption (a zeroed/truncated write), not a legitimate old
 			// generation, so it must not be treated as "no format check needed".
 			return fmt.Errorf("data file %s: format_version 0 (corrupt)", t.db.Path())
+		}
+		if v == 1 {
+			return fmt.Errorf("data file %s predates this format (format_version 1) and is not "+
+				"converted: export its tasks with the old server", t.db.Path())
 		}
 		if v > CurrentDataFormatVersion {
 			return fmt.Errorf(
@@ -322,7 +326,7 @@ func (t *Tenants) Create() (string, UserID, error) {
 			break
 		}
 	}
-	empty, err := json.Marshal(userBlob{StateVersion: 0, Tasks: map[string]task.Task{}})
+	empty, err := json.Marshal(userBlob{StateVersion: 0, Tasks: map[string]wire.Task{}})
 	if err != nil {
 		return "", UserID{}, err
 	}
