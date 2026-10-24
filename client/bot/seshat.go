@@ -98,18 +98,18 @@ func (c *Client) do(ctx context.Context, path, token string, in, out any) error 
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
-func (c *Client) Get(ctx context.Context, token string) ([]task.Task, error) {
+func (c *Client) Get(ctx context.Context, acct Account) ([]task.Task, error) {
 	var out wire.Tasks
-	if err := c.do(ctx, "/api/tasks/get", token, nil, &out); err != nil {
+	if err := c.do(ctx, "/api/tasks/get", acct.Token, nil, &out); err != nil {
 		return nil, err
 	}
 	return fromWire(out.Tasks)
 }
 
 // Write sends one atomic write and returns the created and updated tasks, as stored.
-func (c *Client) Write(ctx context.Context, token string, req wire.WriteRequest) ([]task.Task, error) {
+func (c *Client) Write(ctx context.Context, acct Account, req wire.WriteRequest) ([]task.Task, error) {
 	var out wire.Tasks
-	if err := c.do(ctx, "/api/tasks/write", token, req, &out); err != nil {
+	if err := c.do(ctx, "/api/tasks/write", acct.Token, req, &out); err != nil {
 		return nil, err
 	}
 	return fromWire(out.Tasks)

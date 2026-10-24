@@ -23,7 +23,7 @@ func TestGetSendsBareAuthHeaderAndDecodesEachPayload(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	got, err := NewClient(srv.URL).Get(context.Background(), "sekrit")
+	got, err := NewClient(srv.URL).Get(context.Background(), testAcct)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestGetRefusesAMalformedEnvelope(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 1, Tasks: []wire.Task{bad}})
 		}))
-		if _, err := NewClient(srv.URL).Get(context.Background(), "s"); err == nil {
+		if _, err := NewClient(srv.URL).Get(context.Background(), testAcct); err == nil {
 			t.Errorf("%+v was accepted", bad)
 		}
 		srv.Close()
@@ -66,7 +66,7 @@ func TestWriteSendsTheRequestAndDecodesTasks(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	got, err := NewClient(srv.URL).Write(context.Background(), "s",
+	got, err := NewClient(srv.URL).Write(context.Background(), testAcct,
 		wire.WriteRequest{Update: []wire.Update{{ID: "a", ExpectedVersion: 4, Payload: `{"title":"t"}`}}})
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +99,7 @@ func TestErrorStatusMapping(t *testing.T) {
 			w.WriteHeader(c.status)
 			w.Write([]byte(c.body))
 		}))
-		_, err := NewClient(srv.URL).Get(context.Background(), "s")
+		_, err := NewClient(srv.URL).Get(context.Background(), testAcct)
 		srv.Close()
 
 		var ae *APIError

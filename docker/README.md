@@ -103,13 +103,18 @@ Create `secrets/bot.json`:
   "bot_token": "<from @BotFather>",
   "server_url": "http://seshat:8799",
   "utc_offset": "+02:00",
-  "users": { "<your telegram id>": "<the token from step 3>" }
+  "users": {
+    "<your telegram id>": { "token": "<the token from step 3>", "key": "<the key from your config.json>" }
+  }
 }
 ```
 
-`http://seshat:8799` is the server's name on the stack's own network. **This file holds every bot
-user's seshat token in cleartext**, which makes it the most sensitive file here. Give it to the
-container's user the same way, then start the stack with the `bot` profile:
+`http://seshat:8799` is the server's name on the stack's own network. Each entry of `users` is one
+Telegram user, with that user's token and the `key` from their own `config.json`, which the bot
+uses to read and write their tasks. **This file holds every bot user's seshat token and key in
+cleartext**: whoever can read it can read and change those users' tasks. It is the most sensitive
+file here. Give it to the container's user the same way, then start the stack with the `bot`
+profile:
 
 ```sh
 docker run --rm -v "$PWD/secrets":/s alpine \
@@ -122,7 +127,8 @@ A good start logs `seshat bot started, server=http://seshat:8799, users=1`; stra
 `up -d` that line may not be there yet, so run the `logs` command again. Every later compose
 command that should include the bot needs `--profile bot` as well. To change `bot.json`
 afterwards, edit it as root, or `rm -f` it, create it again and repeat the chown; then
-`docker compose --profile bot restart seshat-bot`.
+`docker compose --profile bot restart seshat-bot`. To add a user, get their Telegram id, their
+token and their key from them, then add their entry and restart the bot the same way.
 [`client/bot/README.md`](../client/bot/README.md) covers the bot itself.
 
 ## Configuration

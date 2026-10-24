@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -63,15 +64,20 @@ func (f *fakeSender) DeleteMessage(ctx context.Context, chatID, messageID int64)
 	return nil
 }
 
+var (
+	testKey  = task.Key{1, 2, 3}
+	testAcct = Account{TelegramID: 42, Token: "sekrit", Key: testKey}
+)
+
 func testConfig() *Config {
 	c := &Config{
 		BotToken:  "t",
 		ServerURL: "http://example.invalid",
 		UTCOffset: "+00:00",
-		Users:     map[string]string{"42": "sekrit"},
+		Users:     map[string]userEntry{"42": {Token: "sekrit", Key: hex.EncodeToString(testKey[:])}},
 	}
 	c.offsetMinutes = 0
-	c.users = map[int64]string{42: "sekrit"}
+	c.users = map[int64]Account{42: testAcct}
 	return c
 }
 
@@ -81,9 +87,9 @@ func newTestBot(f *fakeSender) *Bot {
 
 func TestAuthorizeAcceptsKnownUserInPrivateChat(t *testing.T) {
 	b := newTestBot(&fakeSender{})
-	tok, ok := b.Authorize(42, "private")
-	if !ok || tok != "sekrit" {
-		t.Errorf("Authorize(42, private) = %q,%v; want sekrit,true", tok, ok)
+	acct, ok := b.Authorize(42, "private")
+	if !ok || acct != testAcct {
+		t.Errorf("Authorize(42, private) = %+v,%v; want testAcct,true", acct, ok)
 	}
 }
 
@@ -249,7 +255,7 @@ func TestCaptureCreatesTodoTaskAndShowsCard(t *testing.T) {
 	b, f, done := botWithServer(t, captureServer(t, &got))
 	defer done()
 
-	if err := b.Capture(context.Background(), 42, "sekrit", "call the dentist\nask about the crown", ""); err != nil {
+	if err := b.Capture(context.Background(), 42, testAcct, "call the dentist\nask about the crown", ""); err != nil {
 		t.Fatal(err)
 	}
 	if got.Content.Title != "call the dentist" || got.Content.Description != "ask about the crown" {
@@ -281,7 +287,7 @@ func TestCaptureRejectsEmptyTitleWithoutCallingServer(t *testing.T) {
 	})
 	defer done()
 
-	if err := b.Capture(context.Background(), 42, "sekrit", "   \n  ", ""); err != nil {
+	if err := b.Capture(context.Background(), 42, testAcct, "   \n  ", ""); err != nil {
 		t.Fatal(err)
 	}
 	if called {
@@ -298,7 +304,7 @@ func TestCapturePrefixesANoteWhenGiven(t *testing.T) {
 	defer done()
 
 	note := "That edit prompt expired, so I added this as a new task instead."
-	if err := b.Capture(context.Background(), 42, "sekrit", "x", note); err != nil {
+	if err := b.Capture(context.Background(), 42, testAcct, "x", note); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(f.sent[0].Text, "expired") {
@@ -313,7 +319,7 @@ func TestCaptureSurfacesServerErrorText(t *testing.T) {
 	})
 	defer done()
 
-	if err := b.Capture(context.Background(), 42, "sekrit", "x", ""); err != nil {
+	if err := b.Capture(context.Background(), 42, testAcct, "x", ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.sent) != 1 || !strings.Contains(f.sent[0].Text, "empty request") {
@@ -337,7 +343,7 @@ func TestShowListSendsAPageWhenNotEditing(t *testing.T) {
 	b, f, done := botWithServer(t, seedServer(t, tasks))
 	defer done()
 
-	if err := b.ShowList(context.Background(), 42, 0, "sekrit", "", 0); err != nil {
+	if err := b.ShowList(context.Background(), 42, 0, testAcct, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.sent) != 1 || len(f.edited) != 0 {
@@ -349,7 +355,7 @@ func TestShowListEditsInPlaceWhenGivenAMessageID(t *testing.T) {
 	b, f, done := botWithServer(t, seedServer(t, []task.Task{mk("a")}))
 	defer done()
 
-	if err := b.ShowList(context.Background(), 42, 77, "sekrit", "", 0); err != nil {
+	if err := b.ShowList(context.Background(), 42, 77, testAcct, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.edited) != 1 || len(f.sent) != 0 {
@@ -362,7 +368,7 @@ func TestShowListClampsAnOutOfRangePage(t *testing.T) {
 	defer done()
 
 	// Page 9 no longer exists — clamping must not error or render an empty screen.
-	if err := b.ShowList(context.Background(), 42, 0, "sekrit", "", 9); err != nil {
+	if err := b.ShowList(context.Background(), 42, 0, testAcct, "", 9); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.sent) != 1 || !strings.Contains(f.sent[0].Text, "a") {
@@ -374,7 +380,7 @@ func TestShowListEmpty(t *testing.T) {
 	b, f, done := botWithServer(t, seedServer(t, nil))
 	defer done()
 
-	if err := b.ShowList(context.Background(), 42, 0, "sekrit", "", 0); err != nil {
+	if err := b.ShowList(context.Background(), 42, 0, testAcct, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(strings.ToLower(f.sent[0].Text), "nothing open") {
@@ -389,7 +395,7 @@ func TestShowListWithQueryFiltersByTitle(t *testing.T) {
 	b, f, done := botWithServer(t, seedServer(t, []task.Task{a, bb}))
 	defer done()
 
-	if err := b.ShowList(context.Background(), 42, 0, "sekrit", "dent", 0); err != nil {
+	if err := b.ShowList(context.Background(), 42, 0, testAcct, "dent", 0); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(f.sent[0].Text, "buy milk") {
@@ -408,7 +414,7 @@ func TestOpenCardRendersTheRightTask(t *testing.T) {
 	defer done()
 
 	o := Origin{HasList: true, Page: 0}
-	if err := b.OpenCard(context.Background(), 42, 55, "sekrit", "B", o); err != nil {
+	if err := b.OpenCard(context.Background(), 42, 55, testAcct, "B", o); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.edited) != 1 {
@@ -423,7 +429,7 @@ func TestOpenCardReportsAVanishedTask(t *testing.T) {
 	b, f, done := botWithServer(t, seedServer(t, []task.Task{mk("A")}))
 	defer done()
 
-	err := b.OpenCard(context.Background(), 42, 55, "sekrit", "GONE", Origin{HasList: true})
+	err := b.OpenCard(context.Background(), 42, 55, testAcct, "GONE", Origin{HasList: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -521,7 +527,7 @@ func TestSetPrioritySendsFetchedVersion(t *testing.T) {
 	defer done()
 
 	a := Action{Kind: KindSetPriority, TaskID: "T", Arg: "high", Page: 0}
-	if err := b.SetField(context.Background(), 42, 55, "sekrit", a); err != nil {
+	if err := b.SetField(context.Background(), 42, 55, testAcct, a); err != nil {
 		t.Fatal(err)
 	}
 	if len(u.updates) != 1 {
@@ -545,7 +551,7 @@ func TestSetStatusRetriesOnceOnConflict(t *testing.T) {
 	defer done()
 
 	a := Action{Kind: KindSetStatus, TaskID: "T", Arg: "in_progress"}
-	if err := b.SetField(context.Background(), 42, 55, "sekrit", a); err != nil {
+	if err := b.SetField(context.Background(), 42, 55, testAcct, a); err != nil {
 		t.Fatal(err)
 	}
 	if u.updateCalls != 2 {
@@ -562,7 +568,7 @@ func TestSetDueResolvesKeywordToEndOfLocalDay(t *testing.T) {
 	defer done()
 
 	a := Action{Kind: KindSetDue, TaskID: "T", Arg: "today"}
-	if err := b.SetField(context.Background(), 42, 55, "sekrit", a); err != nil {
+	if err := b.SetField(context.Background(), 42, 55, testAcct, a); err != nil {
 		t.Fatal(err)
 	}
 	got := u.updates[0][0].Content.DueAt
@@ -581,7 +587,7 @@ func TestSetDueClearRemovesTheDate(t *testing.T) {
 	defer done()
 
 	a := Action{Kind: KindSetDue, TaskID: "T", Arg: "clear"}
-	if err := b.SetField(context.Background(), 42, 55, "sekrit", a); err != nil {
+	if err := b.SetField(context.Background(), 42, 55, testAcct, a); err != nil {
 		t.Fatal(err)
 	}
 	if u.updates[0][0].Content.DueAt != nil {
@@ -597,7 +603,7 @@ func TestDoneReturnsToTheList(t *testing.T) {
 	defer done()
 
 	a := Action{Kind: KindDone, TaskID: "T", Page: 0}
-	if err := b.Done(context.Background(), 42, 55, "sekrit", a); err != nil {
+	if err := b.Done(context.Background(), 42, 55, testAcct, a); err != nil {
 		t.Fatal(err)
 	}
 	if u.updates[0][0].Content.Status != task.StatusDone {
@@ -620,7 +626,7 @@ func TestConfirmDeleteWarnsAboutOrphanedChildren(t *testing.T) {
 	defer done()
 
 	a := Action{Kind: KindConfirmDelete, TaskID: "T"}
-	if err := b.ConfirmDelete(context.Background(), 42, 55, "sekrit", a); err != nil {
+	if err := b.ConfirmDelete(context.Background(), 42, 55, testAcct, a); err != nil {
 		t.Fatal(err)
 	}
 	body := strings.ToLower(f.edited[0].Text)
@@ -635,7 +641,7 @@ func TestDoDeleteRemovesAndReturnsToTheList(t *testing.T) {
 	defer done()
 
 	a := Action{Kind: KindDoDelete, TaskID: "T", Page: 0}
-	if err := b.DoDelete(context.Background(), 42, 55, "sekrit", a); err != nil {
+	if err := b.DoDelete(context.Background(), 42, 55, testAcct, a); err != nil {
 		t.Fatal(err)
 	}
 	if u.deleted != "T" {
@@ -652,7 +658,7 @@ func TestDoDeleteRewritesTheParentInTheSameRequest(t *testing.T) {
 	b, _, done := botWithServer(t, u.handler(t))
 	defer done()
 
-	if err := b.DoDelete(context.Background(), 42, 55, "sekrit", Action{Kind: KindDoDelete, TaskID: "T"}); err != nil {
+	if err := b.DoDelete(context.Background(), 42, 55, testAcct, Action{Kind: KindDoDelete, TaskID: "T"}); err != nil {
 		t.Fatal(err)
 	}
 	if u.updateCalls != 1 || u.deleted != "T" {
@@ -668,7 +674,7 @@ func TestDoDeleteReplansOnceOnARace(t *testing.T) {
 	b, f, done := botWithServer(t, u.handler(t))
 	defer done()
 
-	if err := b.DoDelete(context.Background(), 42, 55, "sekrit", Action{Kind: KindDoDelete, TaskID: "T"}); err != nil {
+	if err := b.DoDelete(context.Background(), 42, 55, testAcct, Action{Kind: KindDoDelete, TaskID: "T"}); err != nil {
 		t.Fatal(err)
 	}
 	if u.updateCalls != 2 || u.deleted != "T" || strings.Contains(textOf(f.edited), "no longer exists") {
@@ -681,7 +687,7 @@ func TestDoDeleteSaysGoneOnlyWhenTheTaskIsGone(t *testing.T) {
 	b, f, done := botWithServer(t, u.handler(t))
 	defer done()
 
-	if err := b.DoDelete(context.Background(), 42, 55, "sekrit", Action{Kind: KindDoDelete, TaskID: "T"}); err != nil {
+	if err := b.DoDelete(context.Background(), 42, 55, testAcct, Action{Kind: KindDoDelete, TaskID: "T"}); err != nil {
 		t.Fatal(err)
 	}
 	if u.updateCalls != 1 || !strings.Contains(textOf(f.edited), "no longer exists") {
@@ -695,7 +701,7 @@ func TestSetFieldRetriesOnceOnNotFound(t *testing.T) {
 	defer done()
 
 	a := Action{Kind: KindSetPriority, TaskID: "T", Arg: "high"}
-	if err := b.SetField(context.Background(), 42, 55, "sekrit", a); err != nil {
+	if err := b.SetField(context.Background(), 42, 55, testAcct, a); err != nil {
 		t.Fatal(err)
 	}
 	if u.updateCalls != 2 || !strings.Contains(textOf(f.edited), cardMarker) {
@@ -711,7 +717,7 @@ func TestSetFieldRefusesABlankTitleBeforeAnyRequest(t *testing.T) {
 	defer done()
 
 	a := Action{Kind: KindSetPriority, TaskID: "T", Arg: "high"}
-	if err := b.SetField(context.Background(), 42, 55, "sekrit", a); err != nil {
+	if err := b.SetField(context.Background(), 42, 55, testAcct, a); err != nil {
 		t.Fatal(err)
 	}
 	if u.updateCalls != 0 || !strings.Contains(textOf(f.sent), "title") {
@@ -737,7 +743,7 @@ func TestAnUnreadablePayloadIsListedNotFatal(t *testing.T) {
 	b, f, done := botWithServer(t, unreadableServer(t))
 	defer done()
 
-	if err := b.ShowList(context.Background(), 42, 0, "sekrit", "", 0); err != nil {
+	if err := b.ShowList(context.Background(), 42, 0, testAcct, "", 0); err != nil {
 		t.Fatal(err)
 	}
 	if body := textOf(f.sent); !strings.Contains(body, "(unreadable)") || !strings.Contains(body, "ok") {
@@ -750,7 +756,7 @@ func TestAnUnreadableTaskRefusesEdits(t *testing.T) {
 	defer done()
 
 	a := Action{Kind: KindSetPriority, TaskID: "U", Arg: "high"}
-	if err := b.SetField(context.Background(), 42, 55, "sekrit", a); err != nil {
+	if err := b.SetField(context.Background(), 42, 55, testAcct, a); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(textOf(f.sent), "only be deleted") {
@@ -764,7 +770,7 @@ func TestSetFieldReportsAVanishedTask(t *testing.T) {
 	defer done()
 
 	a := Action{Kind: KindSetPriority, TaskID: "GONE", Arg: "high"}
-	if err := b.SetField(context.Background(), 42, 55, "sekrit", a); err != nil {
+	if err := b.SetField(context.Background(), 42, 55, testAcct, a); err != nil {
 		t.Fatal(err)
 	}
 	if u.updateCalls != 0 {
@@ -782,7 +788,7 @@ func TestPromptFieldPinsTheVersionAtPromptTime(t *testing.T) {
 	defer done()
 
 	a := Action{Kind: KindPromptField, TaskID: "T", Arg: "title", Page: 1}
-	if err := b.PromptField(context.Background(), 42, "sekrit", a); err != nil {
+	if err := b.PromptField(context.Background(), 42, testAcct, a); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.prompts) != 1 {
@@ -806,7 +812,7 @@ func TestHandleReplyAppliesTheEditWithThePinnedVersion(t *testing.T) {
 	defer done()
 
 	b.reg.PutPrompt(Action{Kind: KindPromptField, TaskID: "T", Arg: "title", ExpectedVersion: 2}, 900)
-	if err := b.HandleReply(context.Background(), 42, 900, 901, "sekrit", "a new title"); err != nil {
+	if err := b.HandleReply(context.Background(), 42, 900, 901, testAcct, "a new title"); err != nil {
 		t.Fatal(err)
 	}
 	if len(u.updates) != 1 {
@@ -829,7 +835,7 @@ func TestHandleReplyDoesNotRetryOnConflict(t *testing.T) {
 	defer done()
 
 	b.reg.PutPrompt(Action{Kind: KindPromptField, TaskID: "T", Arg: "title", ExpectedVersion: 2}, 900)
-	if err := b.HandleReply(context.Background(), 42, 900, 901, "sekrit", "mine"); err != nil {
+	if err := b.HandleReply(context.Background(), 42, 900, 901, testAcct, "mine"); err != nil {
 		t.Fatal(err)
 	}
 	if u.updateCalls != 1 {
@@ -858,7 +864,7 @@ func TestHandleReplyOnExpiredPromptCapturesInstead(t *testing.T) {
 	defer done()
 
 	// No prompt registered for 12345.
-	if err := b.HandleReply(context.Background(), 42, 12345, 12346, "sekrit", "some words"); err != nil {
+	if err := b.HandleReply(context.Background(), 42, 12345, 12346, testAcct, "some words"); err != nil {
 		t.Fatal(err)
 	}
 	if added.Content.Title != "some words" {
@@ -875,7 +881,7 @@ func TestHandleReplyParsesTags(t *testing.T) {
 	defer done()
 
 	b.reg.PutPrompt(Action{Kind: KindPromptField, TaskID: "T", Arg: "tags", ExpectedVersion: 4}, 900)
-	if err := b.HandleReply(context.Background(), 42, 900, 901, "sekrit", " work , urgent ,, q3 "); err != nil {
+	if err := b.HandleReply(context.Background(), 42, 900, 901, testAcct, " work , urgent ,, q3 "); err != nil {
 		t.Fatal(err)
 	}
 	got := u.updates[0][0].Content.Tags
@@ -891,7 +897,7 @@ func TestHandleReplyRejectsAnEmptyTitleClientSide(t *testing.T) {
 	defer done()
 
 	b.reg.PutPrompt(Action{Kind: KindPromptField, TaskID: "T", Arg: "title", ExpectedVersion: 4}, 900)
-	if err := b.HandleReply(context.Background(), 42, 900, 901, "sekrit", "    "); err != nil {
+	if err := b.HandleReply(context.Background(), 42, 900, 901, testAcct, "    "); err != nil {
 		t.Fatal(err)
 	}
 	if u.updateCalls != 0 {
@@ -908,7 +914,7 @@ func TestPromptDeletesItsOwnMessageAfterHandling(t *testing.T) {
 	defer done()
 
 	b.reg.PutPrompt(Action{Kind: KindPromptField, TaskID: "T", Arg: "title", ExpectedVersion: 4}, 900)
-	if err := b.HandleReply(context.Background(), 42, 900, 901, "sekrit", "new"); err != nil {
+	if err := b.HandleReply(context.Background(), 42, 900, 901, testAcct, "new"); err != nil {
 		t.Fatal(err)
 	}
 	var sawPrompt bool
@@ -928,7 +934,7 @@ func TestResolveConflictOverwriteWritesWithTheFreshVersion(t *testing.T) {
 	defer done()
 
 	a := Action{Kind: KindOverwrite, TaskID: "T", Arg: "title", Text: "mine wins"}
-	if err := b.ResolveConflict(context.Background(), 42, 55, "sekrit", a); err != nil {
+	if err := b.ResolveConflict(context.Background(), 42, 55, testAcct, a); err != nil {
 		t.Fatal(err)
 	}
 	if len(u.updates) != 1 || u.updates[0][0].Content.Title != "mine wins" {
@@ -945,7 +951,7 @@ func TestResolveConflictKeepTheirsDiscardsTheEdit(t *testing.T) {
 	defer done()
 
 	a := Action{Kind: KindKeepTheirs, TaskID: "T"}
-	if err := b.ResolveConflict(context.Background(), 42, 55, "sekrit", a); err != nil {
+	if err := b.ResolveConflict(context.Background(), 42, 55, testAcct, a); err != nil {
 		t.Fatal(err)
 	}
 	if u.updateCalls != 0 {
@@ -966,7 +972,7 @@ func TestConflictButtonsPreserveHasList(t *testing.T) {
 
 	b.reg.PutPrompt(Action{Kind: KindPromptField, TaskID: "T", Arg: "title",
 		ExpectedVersion: 2, HasList: true, Page: 2, Query: "foo"}, 900)
-	if err := b.HandleReply(context.Background(), 42, 900, 901, "sekrit", "mine"); err != nil {
+	if err := b.HandleReply(context.Background(), 42, 900, 901, testAcct, "mine"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -988,7 +994,7 @@ func TestConflictButtonsPreserveHasList(t *testing.T) {
 		t.Errorf("Overwrite button lost its origin: %+v", overwrite)
 	}
 
-	if err := b.ResolveConflict(context.Background(), 42, 55, "sekrit", overwrite); err != nil {
+	if err := b.ResolveConflict(context.Background(), 42, 55, testAcct, overwrite); err != nil {
 		t.Fatal(err)
 	}
 	last := f.edited[len(f.edited)-1]
@@ -1003,7 +1009,7 @@ func TestHandleCallbackAlwaysAnswers(t *testing.T) {
 	defer done()
 
 	tok, _ := b.reg.Put(Action{Kind: KindOpenTask, TaskID: "T"})
-	if err := b.HandleCallback(context.Background(), 42, 55, "cb1", "sekrit", tok); err != nil {
+	if err := b.HandleCallback(context.Background(), 42, 55, "cb1", testAcct, tok); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.answered) != 1 {
@@ -1015,7 +1021,7 @@ func TestHandleCallbackUnknownTokenEditsNothing(t *testing.T) {
 	b, f, done := botWithServer(t, seedServer(t, []task.Task{mk("a")}))
 	defer done()
 
-	if err := b.HandleCallback(context.Background(), 42, 55, "cb1", "sekrit", "a:bogus"); err != nil {
+	if err := b.HandleCallback(context.Background(), 42, 55, "cb1", testAcct, "a:bogus"); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.edited) != 0 || len(f.sent) != 0 {
@@ -1031,7 +1037,7 @@ func TestHandleCallbackNoopDoesNothingVisible(t *testing.T) {
 	defer done()
 
 	tok, _ := b.reg.Put(Action{Kind: KindNoop})
-	if err := b.HandleCallback(context.Background(), 42, 55, "cb1", "sekrit", tok); err != nil {
+	if err := b.HandleCallback(context.Background(), 42, 55, "cb1", testAcct, tok); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.edited) != 0 || len(f.sent) != 0 {
@@ -1094,7 +1100,7 @@ func TestHandleCallbackRoutesEachKind(t *testing.T) {
 		b, f, done := botWithServer(t, u.handler(t))
 
 		tok, _ := b.reg.Put(Action{Kind: c.kind, TaskID: "T", Arg: c.arg})
-		if err := b.HandleCallback(context.Background(), 42, 55, "cb", "sekrit", tok); err != nil {
+		if err := b.HandleCallback(context.Background(), 42, 55, "cb", testAcct, tok); err != nil {
 			t.Errorf("kind %v: %v", c.kind, err)
 		}
 		wrote := u.updateCalls > 0 || u.deleted != ""
@@ -1130,7 +1136,7 @@ func TestShowPickerReportsAVanishedTask(t *testing.T) {
 	defer done()
 
 	a := Action{Kind: KindPickStatus, TaskID: "GONE"}
-	if err := b.showPicker(context.Background(), 42, 55, "sekrit", a, StatusPickerKeyboard("GONE", Origin{})); err != nil {
+	if err := b.showPicker(context.Background(), 42, 55, testAcct, a, StatusPickerKeyboard("GONE", Origin{})); err != nil {
 		t.Fatal(err)
 	}
 	if u.updateCalls != 0 {
@@ -1200,7 +1206,7 @@ func TestReplyToBotMessageWithNoLivePromptRoutesToCaptureWithNote(t *testing.T) 
 	// No prompt record for this message id — never one (a reply to a card) or
 	// lost (a restart); HandleReply must not tell the difference, and both
 	// capture with the same explanatory note.
-	if err := b.HandleReply(context.Background(), 42, 777, 778, "sekrit", "buy milk"); err != nil {
+	if err := b.HandleReply(context.Background(), 42, 777, 778, testAcct, "buy milk"); err != nil {
 		t.Fatal(err)
 	}
 	if added.Content.Title != "buy milk" {
@@ -1217,7 +1223,7 @@ func TestHandleCallbackPromptFieldSendsAPrompt(t *testing.T) {
 	defer done()
 
 	tok, _ := b.reg.Put(Action{Kind: KindPromptField, TaskID: "T", Arg: "title"})
-	if err := b.HandleCallback(context.Background(), 42, 55, "cb", "sekrit", tok); err != nil {
+	if err := b.HandleCallback(context.Background(), 42, 55, "cb", testAcct, tok); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.prompts) != 1 {

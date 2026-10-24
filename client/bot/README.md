@@ -6,7 +6,7 @@ inbound port** and makes only outbound HTTPS calls to `api.telegram.org`.
 ## Config
 
 `-config <path>`, else `$SESHAT_BOT_CONFIG`, else `~/.config/seshat/bot.json`.
-Mode `0600` — it holds the bot token *and* every user's seshat token.
+Mode `0600` — it holds the bot token *and* every user's seshat token and key.
 `seshat-bot -version` prints the build-time version (`seshat-bot v0.1.0` on a
 release binary, `seshat-bot dev` otherwise) and exits.
 
@@ -15,13 +15,17 @@ release binary, `seshat-bot dev` otherwise) and exits.
   "bot_token": "123456:ABC-DEF…",
   "server_url": "http://127.0.0.1:8799",
   "utc_offset": "+03:00",
-  "users": { "123456789": "<seshat token>" }
+  "users": {
+    "123456789": { "token": "<seshat token>", "key": "<64 hex characters>" }
+  }
 }
 ```
 
 `users` maps a Telegram numeric user id to that user's seshat token — the value
-returned by the server's `/api/admin/users/add`. Anyone not in this map gets no
-reply at all. Find your id by messaging `@userinfobot`.
+returned by the server's `/api/admin/users/add` — and to the `key` from that
+user's own client `config.json`. Anyone not in this map gets no reply at all.
+Find your id by messaging `@userinfobot`. The bot refuses to start if a key is
+missing or is not 64 hex characters.
 
 **Privacy:** the bot holds the token, and the token is the whole account:
 whoever runs the bot can read every task, and Telegram stores every message in
@@ -44,8 +48,8 @@ next to `compose.yaml`, with `"server_url": "http://seshat:8799"`, hand
 the file to the container's UID 65532 instead of keeping it `0600` as
 yourself, and start it with `docker compose --profile bot up -d`: step 4
 of [`docker/README.md`](../../docker/README.md) has the exact commands.
-**`bot.json` holds every user's seshat token in cleartext, and a leaked
-token cannot be rotated.**
+**`bot.json` holds every user's seshat token and key in cleartext, and a
+leaked one cannot be rotated.**
 
 ## systemd
 

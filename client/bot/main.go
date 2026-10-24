@@ -208,7 +208,7 @@ func main() {
 		if !ok {
 			return
 		}
-		token, allowed := b.Authorize(userID, chatType)
+		acct, allowed := b.Authorize(userID, chatType)
 		if !allowed {
 			return
 		}
@@ -228,7 +228,7 @@ func main() {
 			if u.CallbackQuery.Message.Message != nil {
 				msgID = int64(u.CallbackQuery.Message.Message.ID)
 			}
-			err = b.HandleCallback(ctx, chatID, msgID, u.CallbackQuery.ID, token, u.CallbackQuery.Data)
+			err = b.HandleCallback(ctx, chatID, msgID, u.CallbackQuery.ID, acct, u.CallbackQuery.Data)
 		case u.Message != nil:
 			text := u.Message.Text
 			// ParseCommand matches on the WHOLE first token, never a prefix — see
@@ -241,12 +241,12 @@ func main() {
 				case "start", "help":
 					err = b.HandleStart(ctx, chatID)
 				case "list":
-					err = b.ShowList(ctx, chatID, 0, token, "", 0)
+					err = b.ShowList(ctx, chatID, 0, acct, "", 0)
 				case "find":
 					if arg == "" {
 						_, err = sender.Send(ctx, chatID, "Usage: <code>/find some words</code>", nil)
 					} else {
-						err = b.ShowList(ctx, chatID, 0, token, arg, 0)
+						err = b.ShowList(ctx, chatID, 0, acct, arg, 0)
 					}
 				default:
 					// Reachable only if ParseCommand's validCommands ever outgrows
@@ -257,10 +257,10 @@ func main() {
 						"Unknown command. Try /list, /find, /start, or /help.", nil)
 				}
 			} else if u.Message.ReplyToMessage != nil && shouldRouteReplyToHandler(replyTargetSender(u), botID) {
-				err = b.HandleReply(ctx, chatID, int64(u.Message.ReplyToMessage.ID), int64(u.Message.ID), token, text)
+				err = b.HandleReply(ctx, chatID, int64(u.Message.ReplyToMessage.ID), int64(u.Message.ID), acct, text)
 			} else {
 				// Unconditional: a bare message is ALWAYS a new task.
-				err = b.Capture(ctx, chatID, token, text, "")
+				err = b.Capture(ctx, chatID, acct, text, "")
 			}
 		}
 		if err != nil {
