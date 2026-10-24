@@ -31,7 +31,7 @@ type Sender interface {
 // about to act on) it. One wording, used at every call site.
 const msgTaskGone = "That task no longer exists — it may have been deleted elsewhere."
 
-// msgUnreadable answers an edit of a task whose payload did not decode.
+// msgUnreadable answers an edit of a task whose payload did not open or decode.
 const msgUnreadable = "That task can't be read — it can only be deleted."
 
 // msgInternalError is shown for the bot's own bugs — an unhandled action kind,
@@ -81,7 +81,7 @@ const helpText = `Send me any message and it becomes a task — the first line i
 /find &lt;text&gt; — search open task titles
 /help — this message
 
-Privacy note: this bot holds your seshat token, and the token gives full access to every task in your account — not just the ones you create here. So whoever runs this bot can read all of your tasks, and Telegram can read every message you send it. If you have tasks nobody else may see, keep them in a separate seshat account that you use only from the command-line client.`
+Privacy note: this bot holds your seshat token and your encryption key, which together open every task in your account — not just the ones you create here. So whoever runs this bot can read and change all of your tasks: end-to-end encryption does not protect them from this bot's operator. Telegram can read every message in this chat, the tasks the bot shows you included. If you have tasks nobody else may see, keep them in a separate seshat account that you use only from the command-line client.`
 
 func (b *Bot) HandleStart(ctx context.Context, chatID int64) error {
 	_, err := b.s.Send(ctx, chatID, helpText, nil)

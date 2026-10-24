@@ -27,10 +27,12 @@ user's own client `config.json`. Anyone not in this map gets no reply at all.
 Find your id by messaging `@userinfobot`. The bot refuses to start if a key is
 missing or is not 64 hex characters.
 
-**Privacy:** the bot holds the token, and the token is the whole account:
-whoever runs the bot can read every task, and Telegram stores every message in
-cleartext. `/start` says so. The only privacy from the bot operator is a
-separate account used from the CLI only.
+**Privacy:** the bot holds each user's token and encryption key, which together
+open the whole account: whoever runs the bot can read and change every task of
+every user in `users`, so end-to-end encryption does not protect a bot user from
+the bot's operator. Telegram stores every message in the chat in cleartext, the
+lists and cards the bot sends included. `/start` says so. The only privacy from
+the bot operator is a separate account used from the CLI only.
 
 ## BotFather settings
 

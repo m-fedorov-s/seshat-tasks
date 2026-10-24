@@ -64,8 +64,10 @@ func (f *fakeSender) DeleteMessage(ctx context.Context, chatID, messageID int64)
 	return nil
 }
 
+// The test servers seal and open under testKey; otherKey stands for a wrong key.
 var (
 	testKey  = task.Key{1, 2, 3}
+	otherKey = task.Key{9}
 	testAcct = Account{TelegramID: 42, Token: "sekrit", Key: testKey}
 )
 
@@ -131,7 +133,7 @@ func TestHandleStartExplainsCaptureFirst(t *testing.T) {
 		t.Errorf("help should lead with 'any message becomes a task':\n%s", f.sent[0].Text)
 	}
 	// The privacy note must state the whole-account exposure, not a per-task one (spec §10.2).
-	for _, want := range []string{"token", "every task", "telegram", "command-line"} {
+	for _, want := range []string{"token", "encryption key", "every task", "read and change", "end-to-end", "telegram", "command-line"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("help text is missing privacy-note substring %q:\n%s", want, f.sent[0].Text)
 		}
@@ -221,13 +223,39 @@ func botWithServer(t *testing.T, h http.HandlerFunc) (*Bot, *fakeSender, func())
 	return b, f, srv.Close
 }
 
-// toWire is what a server holding tasks sends for them.
+// toWire is what a server holding tasks sends for them, sealed under testKey.
 func toWire(tasks []task.Task) []wire.Task {
 	out := make([]wire.Task, 0, len(tasks))
 	for _, t := range tasks {
-		out = append(out, wire.Task{ID: t.ID, Version: t.Meta.Version, Payload: task.EncodePayload(t)})
+		out = append(out, wire.Task{ID: t.ID, Version: t.Meta.Version, Payload: task.Seal(testKey, t.ID, task.EncodePayload(t))})
 	}
 	return out
+}
+
+// sealedTask is a task at version 1 whose payload is sealed under k.
+func sealedTask(k task.Key, id, payload string) wire.Task {
+	return wire.Task{ID: id, Version: 1, Payload: task.Seal(k, id, payload)}
+}
+
+// openWrite decodes a write as a test server receives it and opens every payload under testKey
+// and its op's id; one that does not open fails the test.
+func openWrite(t *testing.T, r *http.Request) wire.WriteRequest {
+	var req wire.WriteRequest
+	json.NewDecoder(r.Body).Decode(&req)
+	open := func(id, payload string) string {
+		plain, err := task.Open(testKey, id, payload)
+		if err != nil {
+			t.Errorf("the payload of %s does not open under testKey: %v", id, err)
+		}
+		return plain
+	}
+	for i, op := range req.Create {
+		req.Create[i].Payload = open(op.ID, op.Payload)
+	}
+	for i, op := range req.Update {
+		req.Update[i].Payload = open(op.ID, op.Payload)
+	}
+	return req
 }
 
 // captureServer answers a write of exactly one create, echoing it at version 1, and
@@ -238,15 +266,13 @@ func captureServer(t *testing.T, got *task.Task) http.HandlerFunc {
 			t.Errorf("unexpected path %s", r.URL.Path)
 			return
 		}
-		var req wire.WriteRequest
-		json.NewDecoder(r.Body).Decode(&req)
+		req := openWrite(t, r)
 		if len(req.Create) != 1 || len(req.Update)+len(req.Delete) != 0 {
 			t.Errorf("want one create, got %+v", req)
 			return
 		}
-		stored := wire.Task{ID: req.Create[0].ID, Version: 1, Payload: req.Create[0].Payload}
-		*got = task.FromWire(stored)
-		json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 1, Tasks: []wire.Task{stored}})
+		*got = task.FromWire(wire.Task{ID: req.Create[0].ID, Version: 1, Payload: req.Create[0].Payload})
+		json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 1, Tasks: toWire([]task.Task{*got})})
 	}
 }
 
@@ -458,6 +484,7 @@ type sentUpdate struct {
 // with a 409 or a 404 to exercise the retry policy.
 type updateRecorder struct {
 	tasks        []task.Task
+	extra        []wire.Task    // served as they are, after tasks
 	updates      [][]sentUpdate // one entry per write call
 	conflictOn   int            // 1-based write call to answer with 409; 0 = never
 	notFoundOn   int            // 1-based write call to answer with 404; 0 = never
@@ -470,10 +497,9 @@ func (u *updateRecorder) handler(t *testing.T) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/tasks/get":
-			json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 1, Tasks: toWire(u.tasks)})
+			json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 1, Tasks: append(toWire(u.tasks), u.extra...)})
 		case "/api/tasks/write":
-			var req wire.WriteRequest
-			json.NewDecoder(r.Body).Decode(&req)
+			req := openWrite(t, r)
 			u.updateCalls++
 			var written []task.Task
 			var sent []sentUpdate
@@ -669,6 +695,24 @@ func TestDoDeleteRewritesTheParentInTheSameRequest(t *testing.T) {
 	}
 }
 
+// Neither P nor Q is rewritten, though both list T: P is sealed under another key, and Q opens
+// but is not a task.
+func TestDoDeleteLeavesUnreadableParentsAlone(t *testing.T) {
+	u := &updateRecorder{tasks: []task.Task{targetTask()}, extra: []wire.Task{
+		sealedTask(otherKey, "P", task.EncodePayload(mk("P", withChildren("T")))),
+		sealedTask(testKey, "Q", `{"title":5,"child_ids":["T"]}`),
+	}}
+	b, _, done := botWithServer(t, u.handler(t))
+	defer done()
+
+	if err := b.DoDelete(context.Background(), 42, 55, testAcct, Action{Kind: KindDoDelete, TaskID: "T"}); err != nil {
+		t.Fatal(err)
+	}
+	if u.updateCalls != 1 || u.deleted != "T" || len(u.updates[0]) != 0 {
+		t.Errorf("writes = %d, deleted %q, updates %+v", u.updateCalls, u.deleted, u.updates)
+	}
+}
+
 func TestDoDeleteReplansOnceOnARace(t *testing.T) {
 	u := &updateRecorder{tasks: []task.Task{targetTask()}, notFoundOn: 1}
 	b, f, done := botWithServer(t, u.handler(t))
@@ -725,7 +769,7 @@ func TestSetFieldRefusesABlankTitleBeforeAnyRequest(t *testing.T) {
 	}
 }
 
-// unreadableServer serves one task whose payload does not decode and refuses every write.
+// unreadableServer serves one task whose payload does not open and refuses every write.
 func unreadableServer(t *testing.T) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/tasks/get" {

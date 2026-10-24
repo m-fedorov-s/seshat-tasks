@@ -103,27 +103,40 @@ func (c *Client) Get(ctx context.Context, acct Account) ([]task.Task, error) {
 	if err := c.do(ctx, "/api/tasks/get", acct.Token, nil, &out); err != nil {
 		return nil, err
 	}
-	return fromWire(out.Tasks)
+	return fromWire(acct.Key, out.Tasks)
 }
 
-// Write sends one atomic write and returns the created and updated tasks, as stored.
+// Write seals each payload of req under acct's key for its own task id, sends one atomic write,
+// and returns the created and updated tasks, as stored. req itself is left in plaintext.
 func (c *Client) Write(ctx context.Context, acct Account, req wire.WriteRequest) ([]task.Task, error) {
+	sealed := wire.WriteRequest{Delete: req.Delete}
+	for _, op := range req.Create {
+		op.Payload = task.Seal(acct.Key, op.ID, op.Payload)
+		sealed.Create = append(sealed.Create, op)
+	}
+	for _, op := range req.Update {
+		op.Payload = task.Seal(acct.Key, op.ID, op.Payload)
+		sealed.Update = append(sealed.Update, op)
+	}
 	var out wire.Tasks
-	if err := c.do(ctx, "/api/tasks/write", acct.Token, req, &out); err != nil {
+	if err := c.do(ctx, "/api/tasks/write", acct.Token, sealed, &out); err != nil {
 		return nil, err
 	}
-	return fromWire(out.Tasks)
+	return fromWire(acct.Key, out.Tasks)
 }
 
-// fromWire decodes each payload on its own, so one bad payload is one unreadable task. The
-// envelope is strict: a task without an id, a version or a payload fails the whole response.
-func fromWire(ws []wire.Task) ([]task.Task, error) {
+// fromWire opens and decodes each payload on its own, so one bad payload is one unreadable
+// task. The envelope is strict: a task without an id, a version or a payload fails the whole
+// response.
+func fromWire(k task.Key, ws []wire.Task) ([]task.Task, error) {
 	out := make([]task.Task, 0, len(ws))
 	for _, w := range ws {
 		if w.ID == "" || w.Version == 0 || w.Payload == "" {
 			return nil, fmt.Errorf("malformed task %q in the server's response", w.ID)
 		}
-		out = append(out, task.FromWire(w))
+		// A payload that does not open gives "", which FromWire reads as an unreadable task.
+		plain, _ := task.Open(k, w.ID, w.Payload)
+		out = append(out, task.FromWire(wire.Task{ID: w.ID, Version: w.Version, Payload: plain}))
 	}
 	return out, nil
 }
