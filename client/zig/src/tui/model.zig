@@ -1400,6 +1400,7 @@ fn commitEdit(m: *Model, e: *Editing) !Command {
 // The tail every commit shares, whichever editor produced the patch: validate,
 // take ownership of the borrowed strings, move the editor into `in_flight`, emit.
 fn finishCommit(m: *Model, e: *Editing, patch: *edit.Patch, target: Task) !Command {
+    if (try refuseIfUnreadable(m, target)) return .none;
     // Validate against a preview whose strings still borrow the editor buffer —
     // `validate` only reads, and a rejection then costs nothing to undo.
     edit.validate(edit.applyPatch(target.content, patch.*)) catch |err| switch (err) {
@@ -2635,6 +2636,31 @@ test "conflict ALSO reopens the editor and applies the server's version" {
     try std.testing.expectEqual(Priority.low, h.m.tasks[0].content.priority); // server wins
     try std.testing.expectEqual(@as(u64, 9), h.m.tasks[0].meta.version);
     try std.testing.expect(std.mem.indexOf(u8, h.m.status(), "changed on the server") != null);
+}
+
+// A 409 that turns the task unreadable must not let "reapply" overwrite it.
+test "reapplying after a conflict refuses a task that no longer opens" {
+    const a = std.testing.allocator;
+    var tasks = [_]Task{t("a", .medium, .todo, null, &.{})};
+    tasks[0].meta.version = 7;
+    var h: TestHarness = undefined;
+    try h.setup(a, &tasks);
+    defer h.deinit();
+    try h.key(.enter);
+    try h.key(.enter);
+    try h.key(.{ .char = 'X' });
+    try h.key(.enter);
+    try std.testing.expect(h.last == .commit);
+
+    var fresh = [_]Task{t("a", .medium, .todo, null, &.{})};
+    fresh[0].meta.version = 9;
+    fresh[0].content.title = "";
+    fresh[0].unreadable = .does_not_decrypt;
+    try h.send(.{ .conflict = &fresh });
+    try h.key(.enter);
+
+    try std.testing.expect(h.last == .none);
+    try std.testing.expect(std.mem.indexOf(u8, h.m.status(), "unreadable") != null);
 }
 
 // FINAL REVIEW, finding 1 (CRITICAL). `.conflict` restores the editor and THEN
