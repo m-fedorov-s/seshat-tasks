@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -148,6 +149,10 @@ func ParseCapture(text string) (string, string, bool) {
 // userMessage turns an error into something worth showing a human. The project
 // rule is that clients surface the server's own error text.
 func userMessage(err error) string {
+	var stop *noTaskOpensError
+	if errors.As(err, &stop) {
+		return fmt.Sprintf("None of your tasks opens with the key this bot holds for you (tasks: %d). Ask whoever runs this bot to check your key.", stop.tasks)
+	}
 	var ae *APIError
 	if errors.As(err, &ae) {
 		switch ae.Status {
@@ -190,6 +195,10 @@ func (b *Bot) Capture(ctx context.Context, chatID int64, acct Account, text, not
 	if !ok {
 		_, err := b.s.Send(ctx, chatID, "A task needs a title.", nil)
 		return err
+	}
+	// Only for the stop: a key that opens none of the account's tasks writes nothing.
+	if _, err := b.api.Get(ctx, acct); err != nil {
+		return b.fail(ctx, chatID, err)
 	}
 	t := task.Created(task.Content{
 		Title:       title,

@@ -12,6 +12,13 @@ import (
 	"seshat/internal/wire"
 )
 
+// serving answers every request with ws.
+func serving(ws ...wire.Task) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 1, Tasks: ws})
+	}))
+}
+
 func TestGetSendsBareAuthHeaderAndDecodesEachPayload(t *testing.T) {
 	var gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -37,6 +44,25 @@ func TestGetSendsBareAuthHeaderAndDecodesEachPayload(t *testing.T) {
 	}
 	if len(got) != 3 || got[0].Content.Title != "one" || got[0].Meta.Version != 2 || got[0].Unreadable || !got[1].Unreadable || !got[2].Unreadable {
 		t.Fatalf("decoded %+v", got)
+	}
+}
+
+func TestGetStopsWhenNoTaskOpens(t *testing.T) {
+	srv := serving(sealedTask(otherKey, "A", `{"title":"one"}`), wire.Task{ID: "B", Version: 1, Payload: `{"title":"two"}`})
+	defer srv.Close()
+	_, err := NewClient(srv.URL).Get(context.Background(), testAcct)
+	stop, ok := err.(*noTaskOpensError)
+	if !ok || *stop != (noTaskOpensError{42, 2}) {
+		t.Fatalf("err = %v", err)
+	}
+
+	// An empty account passes, and so does one in which only a non-task opens.
+	for _, ws := range [][]wire.Task{nil, {sealedTask(otherKey, "A", "{}"), sealedTask(testKey, "B", "[]")}} {
+		srv := serving(ws...)
+		if _, err := NewClient(srv.URL).Get(context.Background(), testAcct); err != nil {
+			t.Errorf("%d tasks: %v", len(ws), err)
+		}
+		srv.Close()
 	}
 }
 

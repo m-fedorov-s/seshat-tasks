@@ -24,6 +24,17 @@ type APIError struct {
 
 func (e *APIError) Error() string { return fmt.Sprintf("seshat %d: %s", e.Status, e.Msg) }
 
+// noTaskOpensError is the stop of schema/SCHEMA.md → Encryption: the account has tasks and none
+// of them opens with its key. Its text is the operator's log line; it never holds the key.
+type noTaskOpensError struct {
+	telegramID int64
+	tasks      int
+}
+
+func (e *noTaskOpensError) Error() string {
+	return fmt.Sprintf("telegram user %d: none of this account's tasks opens with the key in bot.json (tasks: %d)", e.telegramID, e.tasks)
+}
+
 type Client struct {
 	base string
 	hc   *http.Client
@@ -103,7 +114,14 @@ func (c *Client) Get(ctx context.Context, acct Account) ([]task.Task, error) {
 	if err := c.do(ctx, "/api/tasks/get", acct.Token, nil, &out); err != nil {
 		return nil, err
 	}
-	return fromWire(acct.Key, out.Tasks)
+	tasks, opened, err := fromWire(acct.Key, out.Tasks)
+	if err != nil {
+		return nil, err
+	}
+	if len(tasks) > 0 && opened == 0 {
+		return nil, &noTaskOpensError{acct.TelegramID, len(tasks)}
+	}
+	return tasks, nil
 }
 
 // Write seals each payload of req under acct's key for its own task id, sends one atomic write,
@@ -122,21 +140,27 @@ func (c *Client) Write(ctx context.Context, acct Account, req wire.WriteRequest)
 	if err := c.do(ctx, "/api/tasks/write", acct.Token, sealed, &out); err != nil {
 		return nil, err
 	}
-	return fromWire(acct.Key, out.Tasks)
+	// No stop: these are the payloads this write has just sealed.
+	tasks, _, err := fromWire(acct.Key, out.Tasks)
+	return tasks, err
 }
 
 // fromWire opens and decodes each payload on its own, so one bad payload is one unreadable
-// task. The envelope is strict: a task without an id, a version or a payload fails the whole
-// response.
-func fromWire(k task.Key, ws []wire.Task) ([]task.Task, error) {
+// task, and counts the payloads that opened. The envelope is strict: a task without an id, a
+// version or a payload fails the whole response.
+func fromWire(k task.Key, ws []wire.Task) ([]task.Task, int, error) {
 	out := make([]task.Task, 0, len(ws))
+	opened := 0
 	for _, w := range ws {
 		if w.ID == "" || w.Version == 0 || w.Payload == "" {
-			return nil, fmt.Errorf("malformed task %q in the server's response", w.ID)
+			return nil, 0, fmt.Errorf("malformed task %q in the server's response", w.ID)
 		}
 		// A payload that does not open gives "", which FromWire reads as an unreadable task.
-		plain, _ := task.Open(k, w.ID, w.Payload)
+		plain, err := task.Open(k, w.ID, w.Payload)
+		if err == nil {
+			opened++
+		}
 		out = append(out, task.FromWire(wire.Task{ID: w.ID, Version: w.Version, Payload: plain}))
 	}
-	return out, nil
+	return out, opened, nil
 }

@@ -25,7 +25,10 @@ release binary, `seshat-bot dev` otherwise) and exits.
 returned by the server's `/api/admin/users/add` — and to the `key` from that
 user's own client `config.json`. Anyone not in this map gets no reply at all.
 Find your id by messaging `@userinfobot`. The bot refuses to start if a key is
-missing or is not 64 hex characters.
+missing or is not 64 hex characters. If a user has tasks and none of them opens
+with their key, the bot tells them so and logs their Telegram id. If their
+account is still empty, have them add one task from their client first: on an
+empty account the bot cannot tell a wrong key.
 
 **Privacy:** the bot holds each user's token and encryption key, which together
 open the whole account: whoever runs the bot can read and change every task of

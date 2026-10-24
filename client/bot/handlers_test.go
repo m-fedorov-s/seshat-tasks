@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -258,10 +259,14 @@ func openWrite(t *testing.T, r *http.Request) wire.WriteRequest {
 	return req
 }
 
-// captureServer answers a write of exactly one create, echoing it at version 1, and
-// records the created task in *got.
+// captureServer answers a get with an empty account, and a write of exactly one create by
+// echoing it at version 1; it records the created task in *got.
 func captureServer(t *testing.T, got *task.Task) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/tasks/get" {
+			json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 1})
+			return
+		}
 		if r.URL.Path != "/api/tasks/write" {
 			t.Errorf("unexpected path %s", r.URL.Path)
 			return
@@ -340,6 +345,10 @@ func TestCapturePrefixesANoteWhenGiven(t *testing.T) {
 
 func TestCaptureSurfacesServerErrorText(t *testing.T) {
 	b, f, done := botWithServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/tasks/get" {
+			json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 1})
+			return
+		}
 		w.WriteHeader(http.StatusBadRequest)
 		w.Write([]byte(`{"error":"empty request"}`))
 	})
@@ -350,6 +359,30 @@ func TestCaptureSurfacesServerErrorText(t *testing.T) {
 	}
 	if len(f.sent) != 1 || !strings.Contains(f.sent[0].Text, "empty request") {
 		t.Errorf("server error text was not surfaced verbatim: %+v", f.sent)
+	}
+}
+
+// Under a key that opens none of the account's tasks, capture writes nothing; the user gets one
+// message and the log one line, which names the count and never a key.
+func TestTheStopWritesNothing(t *testing.T) {
+	var logs strings.Builder
+	prev := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	u := &updateRecorder{extra: []wire.Task{sealedTask(otherKey, "A", "{}"), sealedTask(otherKey, "B", "{}")}}
+	b, f, done := botWithServer(t, u.handler(t))
+	defer done()
+
+	if err := b.Capture(context.Background(), 42, testAcct, "a task", ""); err != nil {
+		t.Fatal(err)
+	}
+	if u.updateCalls != 0 || len(f.sent) != 1 || !strings.Contains(f.sent[0].Text, "(tasks: 2)") {
+		t.Errorf("%d writes, sent %q", u.updateCalls, textOf(f.sent))
+	}
+	line := logs.String()
+	if strings.Count(line, "\n") != 1 || !strings.Contains(line, "telegram user 42") || !strings.Contains(line, "(tasks: 2)") ||
+		strings.Contains(line, hex.EncodeToString(testKey[:])) || strings.Contains(line, hex.EncodeToString(otherKey[:])) {
+		t.Errorf("logged %q", line)
 	}
 }
 
