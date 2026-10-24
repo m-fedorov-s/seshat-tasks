@@ -226,6 +226,9 @@ are written together (deleting a task also rewrites its parent), and each task's
 256 bytes. It can still delete or withhold a task, or hand back an older version of one task or
 of the whole account.
 
+If the account has tasks and none of them opens with the config's `key`, every command that
+reads them stops with an error and writes nothing.
+
 Your own machines hold the key and plaintext: the config file, the prompt block's cache under
 `~/.cache/seshat/`, and the shell history of `seshat add` and `update`.
 

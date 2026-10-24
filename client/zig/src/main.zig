@@ -58,6 +58,10 @@ fn reportApiError(client: *Client, err: anyerror) anyerror {
         });
         return error.Reported;
     }
+    if (err == error.NoTaskOpens) {
+        std.debug.print("none of this account's tasks opens with the key in config.json (tasks: {d})\n", .{client.task_count});
+        return error.Reported;
+    }
     if (err != error.ApiFailed) return err;
     const e = client.lastError() orelse return err;
     std.debug.print("server error ({d}): {s}\n", .{ e.code, e.message });
@@ -580,6 +584,9 @@ fn runAdd(
         try renderOne(allocator, init, out, client, &.{preview}, preview, .detailed, now);
         return;
     }
+
+    // Only for the stop: under a wrong key, this task would be the first that opens.
+    _ = client.fetchTasks(allocator) catch |err| return reportApiError(client, err);
 
     var bytes: [16]u8 = undefined;
     init.io.random(&bytes);

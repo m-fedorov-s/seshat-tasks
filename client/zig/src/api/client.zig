@@ -53,6 +53,8 @@ pub const Client = struct {
     // D6: set when a request ran with NO deadline (`concurrent` refused); the front ends
     // announce it once per process. Atomic: the TUI writes it from a worker, reads on the loop.
     deadline_unavailable: std.atomic.Value(bool) = .init(false),
+    // How many tasks the fetch that returned error.NoTaskOpens held, for its message.
+    task_count: usize = 0,
 
     pub fn init(io: std.Io, allocator: std.mem.Allocator, config: *const Config) Client {
         return .{ .io = io, .allocator = allocator, .config = config };
@@ -227,11 +229,17 @@ pub const Client = struct {
 
     // GET all tasks. Everything comes from `alloc`, which MUST be an arena (see
     // `deadlined`); the tasks are parsed .alloc_always, so they do NOT alias the body.
+    // The one call that sees the whole account, so the one that applies the stop.
     pub fn fetchTasks(self: *Client, alloc: std.mem.Allocator) ![]Task {
         const res = try self.request(alloc, .GET, "/api/tasks/get", null);
         defer alloc.free(res.body);
         if (res.status != .ok) return self.fail(res.status, res.body);
-        return parseTasks(alloc, self.config.key_bytes, res.body);
+        const tasks = try parseTasks(alloc, self.config.key_bytes, res.body);
+        if (rules.noTaskOpens(tasks)) {
+            self.task_count = tasks.len;
+            return error.NoTaskOpens;
+        }
+        return tasks;
     }
 
     // writeTasks sends one atomic write. A 409 comes back as `.conflict` carrying the

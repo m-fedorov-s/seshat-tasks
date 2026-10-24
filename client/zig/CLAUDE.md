@@ -83,9 +83,10 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   - **`add`/`update`** share one flag set (`edit.flag_specs`) and the flag→patch builder
     (`edit.patchFromArgs`): `runAdd`/`runUpdate` build an `edit.Patch`, apply it client-side
     (`edit.applyPatch` — `add` over a default `Content` seeded with the positional title; `update`
-    over the freshly-fetched task), `edit.validate` it, then write it: `add` under an id from
-    `rules.encodeId` over `io.random` bytes, `update` stamped by `rules.edited`. `done` is the same
-    update; `delete` sends `rules.planDelete`'s request. A 409 or a 404 prints the conflict message.
+    over the freshly-fetched task), `edit.validate` it, then write it: `add` fetches first, only
+    so that the stop can refuse it, then writes under an id from `rules.encodeId` over
+    `io.random` bytes, `update` stamped by `rules.edited`. `done` is the same update; `delete`
+    sends `rules.planDelete`'s request. A 409 or a 404 prints the conflict message.
     Flags: `--title/--description/--status/--priority/--due/--scheduled/--tags`, plus `--dry-run`
     (render the result **detailed**, no write) and `--verbose` (render the server-returned task
     **compact**). `--tags a,b,c` is a wholesale set (`--tags ""` clears). `update` needs ≥1 edit
@@ -214,8 +215,8 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   `Status`/`Priority` are string enums with an unknown-value `jsonParse` fallback.
 - `src/core/rules.zig` — the client-side rules the server does not enforce, pure: `encodeId`
   (16 random bytes the caller supplies → the 26-character ULID text), `created`/`edited` (the
-  timestamp rules), `Write` + `planDelete`, `unreachableSet`, and `problems` (what `seshat
-  check` reports).
+  timestamp rules), `Write` + `planDelete`, `unreachableSet`, `problems` (what `seshat
+  check` reports), and `noTaskOpens` (the stop: the account has tasks and none of them opens).
 - `src/core/seal.zig` — the sealed payload of `schema/SCHEMA.md` → Encryption, pure (the caller
   supplies the nonce): `seal` pads the plaintext with spaces to a multiple of 256 bytes and
   seals it; `open` returns the padded plaintext, or `NotCiphertext`/`DoesNotDecrypt`. std's
@@ -225,8 +226,10 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   with a nonce of its own from `io.randomSecure` — never `io.random`, which falls back to a pid
   and clock seed. Each payload is opened and decoded on its own (`task.fromWire`, under
   `config.key_bytes`); the envelope is strict, so a task without an id, a version or a payload
-  fails the whole response with `error.BadEnvelope`. No cache (scope A) — every fetch hits the
-  server. Written for a **long-lived caller**, not just the one-shot CLI:
+  fails the whole response with `error.BadEnvelope`. `fetchTasks` alone applies the stop: when
+  `rules.noTaskOpens` holds, it records the task count on the `Client` and returns
+  `error.NoTaskOpens`, which `main.zig`'s `reportApiError` prints. No cache (scope A) — every
+  fetch hits the server. Written for a **long-lived caller**, not just the one-shot CLI:
   - **Caller-provided allocation.** `fetchTasks`/`writeTasks` both take an explicit `alloc` used for
     the connection, the URL, the response body and the parse. Tasks are parsed `.allocate =
     .alloc_always`, so they do **not** alias the response body (which *is* freed before returning —

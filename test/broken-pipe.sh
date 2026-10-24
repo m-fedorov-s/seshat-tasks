@@ -363,6 +363,22 @@ done_json=$(c show --json --filter tag:writecheck)
 [[ $done_json =~ \"completed_at\":[0-9]+ ]] || { echo "FAIL: done set no completed_at: $done_json"; exit 1; }
 echo "PASS: add writes a canonical id at version 1; done writes version 2 with completed_at"
 
+# --- E2E step 2: a key that opens none of the account's tasks --------------------------
+printf '{"url": "http://127.0.0.1:%s", "secret": "%s", "key": "%s"}\n' "$port" "$token" "$other_key" > "$tmp/wrong.json"
+total=$(( $(curl -fsS -H "Authorization: $token" "http://127.0.0.1:$port/api/tasks/get" | grep -o '"payload":' | wc -l) ))
+set +e
+out=$(SESHAT_CONFIG="$tmp/wrong.json" "$bin" show 2>"$tmp/wrong.err"); code=$?
+set -e
+[ "$code" -eq 1 ] && [ -z "$out" ] \
+  && [ "$(cat "$tmp/wrong.err")" = "none of this account's tasks opens with the key in config.json (tasks: $total)" ] \
+  || { echo "FAIL: show under another key exited $code, with stderr:"; cat "$tmp/wrong.err"; exit 1; }
+set +e
+SESHAT_CONFIG="$tmp/wrong.json" "$bin" add "wrong key write" 2>/dev/null; code=$?
+set -e
+[ "$code" -eq 1 ] || { echo "FAIL: add under another key exited $code"; exit 1; }
+[[ $(c show --flat) != *"wrong key write"* ]] || { echo "FAIL: add under another key wrote a task"; exit 1; }
+echo "PASS: under another key, show and add stop with the task count and write nothing"
+
 # --- seshat check, on a clean forest and on a broken one -------------------------------
 set +e
 check_out=$(c check); code=$?
