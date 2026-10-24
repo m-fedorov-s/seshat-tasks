@@ -39,7 +39,7 @@ services:
 
 secrets:
   seshat_admin_token: {file: ./secrets/admin_token}
-  # Holds every bot user's seshat token in cleartext: the most sensitive file here.
+  # Holds every bot user's seshat token and key in cleartext: the most sensitive file here.
   seshat_bot_config: {file: ./secrets/bot.json}
 
 volumes:

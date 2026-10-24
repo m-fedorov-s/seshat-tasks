@@ -5,10 +5,19 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"seshat/internal/task"
 	"seshat/internal/wire"
 )
+
+// serving answers every request with ws.
+func serving(ws ...wire.Task) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 1, Tasks: ws})
+	}))
+}
 
 func TestGetSendsBareAuthHeaderAndDecodesEachPayload(t *testing.T) {
 	var gotAuth string
@@ -18,12 +27,14 @@ func TestGetSendsBareAuthHeaderAndDecodesEachPayload(t *testing.T) {
 			t.Errorf("path = %q", r.URL.Path)
 		}
 		json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 7, Tasks: []wire.Task{
-			{ID: "a", Version: 2, Payload: `{"title":"one"}`},
+			{ID: "a", Version: 2, Payload: task.Seal(testKey, "a", `{"title":"one"}`)},
+			sealedTask(otherKey, "b", `{"title":"two"}`),
+			{ID: "c", Version: 1, Payload: `{"title":"three"}`},
 		}})
 	}))
 	defer srv.Close()
 
-	got, err := NewClient(srv.URL).Get(context.Background(), "sekrit")
+	got, err := NewClient(srv.URL).Get(context.Background(), testAcct)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,8 +42,27 @@ func TestGetSendsBareAuthHeaderAndDecodesEachPayload(t *testing.T) {
 	if gotAuth != "sekrit" {
 		t.Errorf("Authorization = %q, want %q", gotAuth, "sekrit")
 	}
-	if len(got) != 1 || got[0].Content.Title != "one" || got[0].Meta.Version != 2 || got[0].Unreadable {
+	if len(got) != 3 || got[0].Content.Title != "one" || got[0].Meta.Version != 2 || got[0].Unreadable || !got[1].Unreadable || !got[2].Unreadable {
 		t.Fatalf("decoded %+v", got)
+	}
+}
+
+func TestGetStopsWhenNoTaskOpens(t *testing.T) {
+	srv := serving(sealedTask(otherKey, "A", `{"title":"one"}`), wire.Task{ID: "B", Version: 1, Payload: `{"title":"two"}`})
+	defer srv.Close()
+	_, err := NewClient(srv.URL).Get(context.Background(), testAcct)
+	stop, ok := err.(*noTaskOpensError)
+	if !ok || *stop != (noTaskOpensError{42, 2}) {
+		t.Fatalf("err = %v", err)
+	}
+
+	// An empty account passes, and so does one in which only a non-task opens.
+	for _, ws := range [][]wire.Task{nil, {sealedTask(otherKey, "A", "{}"), sealedTask(testKey, "B", "[]")}} {
+		srv := serving(ws...)
+		if _, err := NewClient(srv.URL).Get(context.Background(), testAcct); err != nil {
+			t.Errorf("%d tasks: %v", len(ws), err)
+		}
+		srv.Close()
 	}
 }
 
@@ -45,7 +75,7 @@ func TestGetRefusesAMalformedEnvelope(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 1, Tasks: []wire.Task{bad}})
 		}))
-		if _, err := NewClient(srv.URL).Get(context.Background(), "s"); err == nil {
+		if _, err := NewClient(srv.URL).Get(context.Background(), testAcct); err == nil {
 			t.Errorf("%+v was accepted", bad)
 		}
 		srv.Close()
@@ -57,22 +87,24 @@ func TestWriteSendsTheRequestAndDecodesTasks(t *testing.T) {
 		if r.URL.Path != "/api/tasks/write" {
 			t.Errorf("path = %q", r.URL.Path)
 		}
-		var req wire.WriteRequest
-		json.NewDecoder(r.Body).Decode(&req)
-		if len(req.Update) != 1 || req.Update[0].ExpectedVersion != 4 {
+		req := openWrite(t, r)
+		if len(req.Update) != 1 || req.Update[0].ExpectedVersion != 4 || strings.TrimRight(req.Update[0].Payload, " ") != `{"title":"t"}` {
 			t.Errorf("request = %+v", req)
 		}
-		json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 9, Tasks: []wire.Task{{ID: "a", Version: 5, Payload: `{"title":"t"}`}}})
+		json.NewEncoder(w).Encode(wire.Tasks{StateVersion: 9, Tasks: []wire.Task{{ID: "a", Version: 5, Payload: task.Seal(testKey, "a", `{"title":"t"}`)}}})
 	}))
 	defer srv.Close()
 
-	got, err := NewClient(srv.URL).Write(context.Background(), "s",
-		wire.WriteRequest{Update: []wire.Update{{ID: "a", ExpectedVersion: 4, Payload: `{"title":"t"}`}}})
+	req := wire.WriteRequest{Update: []wire.Update{{ID: "a", ExpectedVersion: 4, Payload: `{"title":"t"}`}}}
+	got, err := NewClient(srv.URL).Write(context.Background(), testAcct, req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != 1 || got[0].Meta.Version != 5 || got[0].Content.Title != "t" {
 		t.Fatalf("got %+v", got)
+	}
+	if req.Update[0].Payload != `{"title":"t"}` {
+		t.Errorf("Write sealed the caller's request: %+v", req)
 	}
 }
 
@@ -99,7 +131,7 @@ func TestErrorStatusMapping(t *testing.T) {
 			w.WriteHeader(c.status)
 			w.Write([]byte(c.body))
 		}))
-		_, err := NewClient(srv.URL).Get(context.Background(), "s")
+		_, err := NewClient(srv.URL).Get(context.Background(), testAcct)
 		srv.Close()
 
 		var ae *APIError

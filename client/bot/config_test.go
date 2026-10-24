@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -45,6 +47,8 @@ func TestParseUTCOffset(t *testing.T) {
 	}
 }
 
+const goodKey = "00112233445566778899AABBCCDDEEFFffeeddccbbaa99887766554433221100"
+
 func writeConfig(t *testing.T, body string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -60,7 +64,7 @@ func TestLoadConfigValid(t *testing.T) {
 		"bot_token": "123:ABC",
 		"server_url": "http://127.0.0.1:8080",
 		"utc_offset": "+03:00",
-		"users": {"42": "sekrit"}
+		"users": {"42": {"token": "sekrit", "key": "`+goodKey+`"}}
 	}`)
 	cfg, err := LoadConfig(p)
 	if err != nil {
@@ -69,17 +73,17 @@ func TestLoadConfigValid(t *testing.T) {
 	if cfg.OffsetMinutes() != 180 {
 		t.Errorf("OffsetMinutes = %d, want 180", cfg.OffsetMinutes())
 	}
-	tok, ok := cfg.TokenFor(42)
-	if !ok || tok != "sekrit" {
-		t.Errorf("TokenFor(42) = %q,%v; want sekrit,true", tok, ok)
+	acct, ok := cfg.AccountFor(42)
+	if !ok || acct.TelegramID != 42 || acct.Token != "sekrit" || hex.EncodeToString(acct.Key[:]) != strings.ToLower(goodKey) {
+		t.Errorf("AccountFor(42) = %+v,%v", acct, ok)
 	}
-	if _, ok := cfg.TokenFor(43); ok {
-		t.Error("TokenFor(43) should not resolve")
+	if _, ok := cfg.AccountFor(43); ok {
+		t.Error("AccountFor(43) should not resolve")
 	}
 }
 
 func TestLoadConfigDefaultsOffset(t *testing.T) {
-	p := writeConfig(t, `{"bot_token":"t","server_url":"http://x","users":{"1":"s"}}`)
+	p := writeConfig(t, `{"bot_token":"t","server_url":"http://x","users":{"1":{"token":"s","key":"`+goodKey+`"}}}`)
 	cfg, err := LoadConfig(p)
 	if err != nil {
 		t.Fatal(err)
@@ -90,19 +94,31 @@ func TestLoadConfigDefaultsOffset(t *testing.T) {
 }
 
 func TestLoadConfigRefusals(t *testing.T) {
+	user := `{"token":"s","key":"` + goodKey + `"}`
 	cases := map[string]string{
-		"empty bot_token":  `{"bot_token":"","server_url":"http://x","users":{"1":"s"}}`,
-		"empty server_url": `{"bot_token":"t","server_url":"","users":{"1":"s"}}`,
+		"empty bot_token":  `{"bot_token":"","server_url":"http://x","users":{"1":` + user + `}}`,
+		"empty server_url": `{"bot_token":"t","server_url":"","users":{"1":` + user + `}}`,
 		"empty users":      `{"bot_token":"t","server_url":"http://x","users":{}}`,
 		"absent users":     `{"bot_token":"t","server_url":"http://x"}`,
-		"bad offset":       `{"bot_token":"t","server_url":"http://x","utc_offset":"nope","users":{"1":"s"}}`,
-		"non-numeric id":   `{"bot_token":"t","server_url":"http://x","users":{"abc":"s"}}`,
-		"empty token":      `{"bot_token":"t","server_url":"http://x","users":{"1":""}}`,
+		"bad offset":       `{"bot_token":"t","server_url":"http://x","utc_offset":"nope","users":{"1":` + user + `}}`,
+		"non-numeric id":   `{"bot_token":"t","server_url":"http://x","users":{"abc":` + user + `}}`,
+		"empty token":      `{"bot_token":"t","server_url":"http://x","users":{"1":{"token":"","key":"` + goodKey + `"}}}`,
+		"the string form":  `{"bot_token":"t","server_url":"http://x","users":{"1":"s"}}`,
+		"absent key":       `{"bot_token":"t","server_url":"http://x","users":{"1":{"token":"s"}}}`,
 		"malformed json":   `{`,
 	}
 	for name, body := range cases {
 		if _, err := LoadConfig(writeConfig(t, body)); err == nil {
 			t.Errorf("%s: expected refusal, got nil error", name)
 		}
+	}
+}
+
+func TestLoadConfigKeyErrorNamesTheUserNotTheKey(t *testing.T) {
+	bad := goodKey[:63] + "g"
+	_, err := LoadConfig(writeConfig(t, `{"bot_token":"t","server_url":"http://x","users":{"123456789":{"token":"s","key":"`+bad+`"}}}`))
+	want := `user 123456789: "key" must be 64 hex characters: copy it from that user's config.json`
+	if err == nil || !strings.HasSuffix(err.Error(), want) || strings.Contains(err.Error(), bad) {
+		t.Errorf("err = %v", err)
 	}
 }

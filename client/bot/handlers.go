@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -31,7 +32,7 @@ type Sender interface {
 // about to act on) it. One wording, used at every call site.
 const msgTaskGone = "That task no longer exists — it may have been deleted elsewhere."
 
-// msgUnreadable answers an edit of a task whose payload did not decode.
+// msgUnreadable answers an edit of a task whose payload did not open or decode.
 const msgUnreadable = "That task can't be read — it can only be deleted."
 
 // msgInternalError is shown for the bot's own bugs — an unhandled action kind,
@@ -52,7 +53,7 @@ func NewBot(cfg *Config, api *Client, reg *Registry, s Sender, now func() int64)
 	return &Bot{cfg: cfg, api: api, reg: reg, s: s, now: now}
 }
 
-// Authorize resolves an update's sender to a seshat token, refusing anyone not in
+// Authorize resolves an update's sender to their account, refusing anyone not in
 // the users map and any chat that is not one-to-one.
 //
 // The chat-type check is not redundant with the allowlist: the allowlist checks
@@ -60,19 +61,19 @@ func NewBot(cfg *Config, api *Client, reg *Registry, s Sender, now func() int64)
 // /list@seshatbot in a group passes the identity check, and the bot would render
 // their entire task list into that group. Telegram's default group privacy mode
 // does not help, because commands are exactly what it still delivers.
-func (b *Bot) Authorize(userID int64, chatType string) (string, bool) {
+func (b *Bot) Authorize(userID int64, chatType string) (Account, bool) {
 	if chatType != "private" {
 		log.Printf("refused: non-private chat (type=%q, user=%d)", chatType, userID)
-		return "", false
+		return Account{}, false
 	}
-	tok, ok := b.cfg.TokenFor(userID)
+	acct, ok := b.cfg.AccountFor(userID)
 	if !ok {
 		// No reply at all: fail closed, and do not confirm to a stranger that the
 		// bot is live.
 		log.Printf("refused: unknown telegram user %d", userID)
-		return "", false
+		return Account{}, false
 	}
-	return tok, true
+	return acct, true
 }
 
 const helpText = `Send me any message and it becomes a task — the first line is the title, anything after it is the description.
@@ -81,7 +82,7 @@ const helpText = `Send me any message and it becomes a task — the first line i
 /find &lt;text&gt; — search open task titles
 /help — this message
 
-Privacy note: this bot holds your seshat token, and the token gives full access to every task in your account — not just the ones you create here. So whoever runs this bot can read all of your tasks, and Telegram can read every message you send it. If you have tasks nobody else may see, keep them in a separate seshat account that you use only from the command-line client.`
+Privacy note: this bot holds your seshat token and your encryption key, which together open every task in your account — not just the ones you create here. So whoever runs this bot can read and change all of your tasks: end-to-end encryption does not protect them from this bot's operator. Telegram can read every message in this chat, the tasks the bot shows you included. If you have tasks nobody else may see, keep them in a separate seshat account that you use only from the command-line client.`
 
 func (b *Bot) HandleStart(ctx context.Context, chatID int64) error {
 	_, err := b.s.Send(ctx, chatID, helpText, nil)
@@ -148,6 +149,10 @@ func ParseCapture(text string) (string, string, bool) {
 // userMessage turns an error into something worth showing a human. The project
 // rule is that clients surface the server's own error text.
 func userMessage(err error) string {
+	var stop *noTaskOpensError
+	if errors.As(err, &stop) {
+		return fmt.Sprintf("None of your tasks opens with the key this bot holds for you (tasks: %d). Ask whoever runs this bot to check your key.", stop.tasks)
+	}
 	var ae *APIError
 	if errors.As(err, &ae) {
 		switch ae.Status {
@@ -185,11 +190,15 @@ func (b *Bot) failInternal(ctx context.Context, chatID int64, err error) error {
 
 // Capture creates a task from a bare message. note, when non-empty, is prepended
 // to the reply to explain why this became a task (see the expired-prompt path).
-func (b *Bot) Capture(ctx context.Context, chatID int64, token, text, note string) error {
+func (b *Bot) Capture(ctx context.Context, chatID int64, acct Account, text, note string) error {
 	title, desc, ok := ParseCapture(text)
 	if !ok {
 		_, err := b.s.Send(ctx, chatID, "A task needs a title.", nil)
 		return err
+	}
+	// Only for the stop: a key that opens none of the account's tasks writes nothing.
+	if _, err := b.api.Get(ctx, acct); err != nil {
+		return b.fail(ctx, chatID, err)
 	}
 	t := task.Created(task.Content{
 		Title:       title,
@@ -197,7 +206,7 @@ func (b *Bot) Capture(ctx context.Context, chatID int64, token, text, note strin
 		Status:      task.StatusTodo,
 		Priority:    task.PriorityNone,
 	}, b.now())
-	written, err := b.api.Write(ctx, token, wire.WriteRequest{Create: []wire.Create{task.ToCreate(t)}})
+	written, err := b.api.Write(ctx, acct, wire.WriteRequest{Create: []wire.Create{task.ToCreate(t)}})
 	if err == nil && len(written) != 1 {
 		err = errors.New("the server echoed no created task")
 	}
@@ -227,8 +236,8 @@ func (b *Bot) deliver(ctx context.Context, chatID, editMsgID int64, text string,
 }
 
 // ShowList renders /list (query == "") or /find (query != "") at the given page.
-func (b *Bot) ShowList(ctx context.Context, chatID, editMsgID int64, token, query string, page int) error {
-	tasks, err := b.api.Get(ctx, token)
+func (b *Bot) ShowList(ctx context.Context, chatID, editMsgID int64, acct Account, query string, page int) error {
+	tasks, err := b.api.Get(ctx, acct)
 	if err != nil {
 		return b.fail(ctx, chatID, err)
 	}
@@ -250,8 +259,8 @@ func (b *Bot) ShowList(ctx context.Context, chatID, editMsgID int64, token, quer
 
 // OpenCard renders one task's card. It re-fetches rather than trusting anything
 // captured at render time.
-func (b *Bot) OpenCard(ctx context.Context, chatID, editMsgID int64, token, taskID string, o Origin) error {
-	tasks, err := b.api.Get(ctx, token)
+func (b *Bot) OpenCard(ctx context.Context, chatID, editMsgID int64, acct Account, taskID string, o Origin) error {
+	tasks, err := b.api.Get(ctx, acct)
 	if err != nil {
 		return b.fail(ctx, chatID, err)
 	}
@@ -282,9 +291,9 @@ var errTaskGone = errors.New("task no longer exists")
 // pinnedVersion != 0  -> free-text regime: use the pinned version and do NOT
 //
 //	retry. See Task 14 and spec §8.
-func (b *Bot) applyEdit(ctx context.Context, token, taskID string, pinnedVersion uint64, patch func(*task.Content)) (task.Task, error) {
+func (b *Bot) applyEdit(ctx context.Context, acct Account, taskID string, pinnedVersion uint64, patch func(*task.Content)) (task.Task, error) {
 	attempt := func() (task.Task, error) {
-		tasks, err := b.api.Get(ctx, token)
+		tasks, err := b.api.Get(ctx, acct)
 		if err != nil {
 			return task.Task{}, err
 		}
@@ -305,7 +314,7 @@ func (b *Bot) applyEdit(ctx context.Context, token, taskID string, pinnedVersion
 		if pinnedVersion != 0 {
 			edited.Meta.Version = pinnedVersion
 		}
-		updated, err := b.api.Write(ctx, token, wire.WriteRequest{Update: []wire.Update{task.ToUpdate(edited)}})
+		updated, err := b.api.Write(ctx, acct, wire.WriteRequest{Update: []wire.Update{task.ToUpdate(edited)}})
 		if err != nil {
 			return task.Task{}, err
 		}
@@ -339,18 +348,18 @@ func (b *Bot) originOf(a Action) Origin {
 }
 
 // afterMutation reports a failure or re-renders the card.
-func (b *Bot) afterMutation(ctx context.Context, chatID, editMsgID int64, token string, a Action, err error) error {
+func (b *Bot) afterMutation(ctx context.Context, chatID, editMsgID int64, acct Account, a Action, err error) error {
 	if errors.Is(err, errTaskGone) {
 		return b.deliver(ctx, chatID, editMsgID, msgTaskGone, nil)
 	}
 	if err != nil {
 		return b.fail(ctx, chatID, err)
 	}
-	return b.OpenCard(ctx, chatID, editMsgID, token, a.TaskID, b.originOf(a))
+	return b.OpenCard(ctx, chatID, editMsgID, acct, a.TaskID, b.originOf(a))
 }
 
 // SetField commits one picker choice.
-func (b *Bot) SetField(ctx context.Context, chatID, editMsgID int64, token string, a Action) error {
+func (b *Bot) SetField(ctx context.Context, chatID, editMsgID int64, acct Account, a Action) error {
 	var patch func(*task.Content)
 	switch a.Kind {
 	case KindSetStatus:
@@ -376,15 +385,15 @@ func (b *Bot) SetField(ctx context.Context, chatID, editMsgID int64, token strin
 	default:
 		return b.failInternal(ctx, chatID, errors.New("unhandled field action"))
 	}
-	_, err := b.applyEdit(ctx, token, a.TaskID, 0, patch)
-	return b.afterMutation(ctx, chatID, editMsgID, token, a, err)
+	_, err := b.applyEdit(ctx, acct, a.TaskID, 0, patch)
+	return b.afterMutation(ctx, chatID, editMsgID, acct, a, err)
 }
 
 // Done marks the task done and returns to the originating list rather than
 // re-rendering a card for a task that has just left the open set — which would
 // leave a Back button pointing into a listing the task is no longer in.
-func (b *Bot) Done(ctx context.Context, chatID, editMsgID int64, token string, a Action) error {
-	_, err := b.applyEdit(ctx, token, a.TaskID, 0, func(c *task.Content) {
+func (b *Bot) Done(ctx context.Context, chatID, editMsgID int64, acct Account, a Action) error {
+	_, err := b.applyEdit(ctx, acct, a.TaskID, 0, func(c *task.Content) {
 		c.Status = task.StatusDone
 	})
 	if errors.Is(err, errTaskGone) {
@@ -393,11 +402,11 @@ func (b *Bot) Done(ctx context.Context, chatID, editMsgID int64, token string, a
 	if err != nil {
 		return b.fail(ctx, chatID, err)
 	}
-	return b.ShowList(ctx, chatID, editMsgID, token, a.Query, a.Page)
+	return b.ShowList(ctx, chatID, editMsgID, acct, a.Query, a.Page)
 }
 
-func (b *Bot) ConfirmDelete(ctx context.Context, chatID, editMsgID int64, token string, a Action) error {
-	tasks, err := b.api.Get(ctx, token)
+func (b *Bot) ConfirmDelete(ctx context.Context, chatID, editMsgID int64, acct Account, a Action) error {
+	tasks, err := b.api.Get(ctx, acct)
 	if err != nil {
 		return b.fail(ctx, chatID, err)
 	}
@@ -412,9 +421,9 @@ func (b *Bot) ConfirmDelete(ctx context.Context, chatID, editMsgID int64, token 
 
 // DoDelete deletes the task and rewrites every list holding it (task.PlanDelete),
 // planned against a fresh fetch and re-planned once on a race.
-func (b *Bot) DoDelete(ctx context.Context, chatID, editMsgID int64, token string, a Action) error {
+func (b *Bot) DoDelete(ctx context.Context, chatID, editMsgID int64, acct Account, a Action) error {
 	attempt := func() error {
-		tasks, err := b.api.Get(ctx, token)
+		tasks, err := b.api.Get(ctx, acct)
 		if err != nil {
 			return err
 		}
@@ -422,7 +431,7 @@ func (b *Bot) DoDelete(ctx context.Context, chatID, editMsgID int64, token strin
 		if !ok {
 			return errTaskGone
 		}
-		_, err = b.api.Write(ctx, token, task.PlanDelete(tasks, t, b.now()))
+		_, err = b.api.Write(ctx, acct, task.PlanDelete(tasks, t, b.now()))
 		return err
 	}
 	err := attempt()
@@ -435,7 +444,7 @@ func (b *Bot) DoDelete(ctx context.Context, chatID, editMsgID int64, token strin
 	if err != nil {
 		return b.fail(ctx, chatID, err)
 	}
-	return b.ShowList(ctx, chatID, editMsgID, token, a.Query, a.Page)
+	return b.ShowList(ctx, chatID, editMsgID, acct, a.Query, a.Page)
 }
 
 var promptCopy = map[string]string{
@@ -471,12 +480,12 @@ func applyTextPatch(field, value string) func(*task.Content) {
 //
 // The prompt is a NEW message, not an edit: ForceReply cannot be attached through
 // EditMessageText, which accepts only inline keyboards.
-func (b *Bot) PromptField(ctx context.Context, chatID int64, token string, a Action) error {
+func (b *Bot) PromptField(ctx context.Context, chatID int64, acct Account, a Action) error {
 	copyText, ok := promptCopy[a.Arg]
 	if !ok {
 		return b.failInternal(ctx, chatID, errors.New("unknown prompt field "+a.Arg))
 	}
-	tasks, err := b.api.Get(ctx, token)
+	tasks, err := b.api.Get(ctx, acct)
 	if err != nil {
 		return b.fail(ctx, chatID, err)
 	}
@@ -508,10 +517,10 @@ func (b *Bot) PromptField(ctx context.Context, chatID int64, token string, a Act
 // typed words is worse than creating a task the user can delete from the card
 // we are about to show them. See dispatch's routing in main.go, which sends any
 // reply to a bot message here regardless of whether the prompt is still live.
-func (b *Bot) HandleReply(ctx context.Context, chatID, promptMsgID, replyMsgID int64, token, text string) error {
+func (b *Bot) HandleReply(ctx context.Context, chatID, promptMsgID, replyMsgID int64, acct Account, text string) error {
 	a, ok := b.reg.GetByPrompt(promptMsgID)
 	if !ok {
-		return b.Capture(ctx, chatID, token, text,
+		return b.Capture(ctx, chatID, acct, text,
 			"I couldn't match that to an open edit prompt, so I added it as a new task instead.")
 	}
 	value := strings.TrimSpace(text)
@@ -527,25 +536,25 @@ func (b *Bot) HandleReply(ctx context.Context, chatID, promptMsgID, replyMsgID i
 	// Tidy up the prompt so the chat does not accumulate them. Best-effort.
 	_ = b.s.DeleteMessage(ctx, chatID, promptMsgID)
 
-	_, err := b.applyEdit(ctx, token, a.TaskID, a.ExpectedVersion, patch)
+	_, err := b.applyEdit(ctx, acct, a.TaskID, a.ExpectedVersion, patch)
 	if errors.Is(err, errTaskGone) {
 		_, sErr := b.s.Send(ctx, chatID, msgTaskGone, nil)
 		return sErr
 	}
 	if isRace(err) {
-		return b.showConflict(ctx, chatID, token, a, value)
+		return b.showConflict(ctx, chatID, acct, a, value)
 	}
 	if err != nil {
 		return b.fail(ctx, chatID, err)
 	}
-	return b.OpenCard(ctx, chatID, 0, token, a.TaskID, b.originOf(a))
+	return b.OpenCard(ctx, chatID, 0, acct, a.TaskID, b.originOf(a))
 }
 
 // showConflict surfaces a free-text conflict as DATA, not an error: both values,
 // and a choice. This mirrors the TUI's Stage 1 decision that the user's typed
 // value is never lost to a conflict.
-func (b *Bot) showConflict(ctx context.Context, chatID int64, token string, a Action, typed string) error {
-	tasks, err := b.api.Get(ctx, token)
+func (b *Bot) showConflict(ctx context.Context, chatID int64, acct Account, a Action, typed string) error {
+	tasks, err := b.api.Get(ctx, acct)
 	if err != nil {
 		return b.fail(ctx, chatID, err)
 	}
@@ -580,9 +589,9 @@ func (b *Bot) showConflict(ctx context.Context, chatID int64, token string, a Ac
 }
 
 // ResolveConflict applies the user's choice from showConflict.
-func (b *Bot) ResolveConflict(ctx context.Context, chatID, editMsgID int64, token string, a Action) error {
+func (b *Bot) ResolveConflict(ctx context.Context, chatID, editMsgID int64, acct Account, a Action) error {
 	if a.Kind == KindKeepTheirs {
-		return b.OpenCard(ctx, chatID, editMsgID, token, a.TaskID, b.originOf(a))
+		return b.OpenCard(ctx, chatID, editMsgID, acct, a.TaskID, b.originOf(a))
 	}
 	patch := applyTextPatch(a.Arg, a.Text)
 	if patch == nil {
@@ -590,14 +599,14 @@ func (b *Bot) ResolveConflict(ctx context.Context, chatID, editMsgID int64, toke
 	}
 	// The user has now SEEN the other value and chosen to overwrite, so the fresh
 	// version is the right guard (pinnedVersion 0).
-	_, err := b.applyEdit(ctx, token, a.TaskID, 0, patch)
-	return b.afterMutation(ctx, chatID, editMsgID, token, a, err)
+	_, err := b.applyEdit(ctx, acct, a.TaskID, 0, patch)
+	return b.afterMutation(ctx, chatID, editMsgID, acct, a, err)
 }
 
 // HandleCallback resolves a button token and routes it. AnswerCallbackQuery is
 // called on EVERY path, including failures — otherwise Telegram leaves a spinner
 // stuck on the button.
-func (b *Bot) HandleCallback(ctx context.Context, chatID, msgID int64, callbackID, token, data string) error {
+func (b *Bot) HandleCallback(ctx context.Context, chatID, msgID int64, callbackID string, acct Account, data string) error {
 	a, ok := b.reg.Get(data)
 	if !ok {
 		// Restart, or LRU eviction. Fail closed: edit nothing, say why.
@@ -612,27 +621,27 @@ func (b *Bot) HandleCallback(ctx context.Context, chatID, msgID int64, callbackI
 	case KindNoop:
 		return nil
 	case KindPage, KindBack:
-		return b.ShowList(ctx, chatID, msgID, token, a.Query, a.Page)
+		return b.ShowList(ctx, chatID, msgID, acct, a.Query, a.Page)
 	case KindOpenTask:
-		return b.OpenCard(ctx, chatID, msgID, token, a.TaskID, o)
+		return b.OpenCard(ctx, chatID, msgID, acct, a.TaskID, o)
 	case KindPickStatus:
-		return b.showPicker(ctx, chatID, msgID, token, a, StatusPickerKeyboard(a.TaskID, o))
+		return b.showPicker(ctx, chatID, msgID, acct, a, StatusPickerKeyboard(a.TaskID, o))
 	case KindPickPriority:
-		return b.showPicker(ctx, chatID, msgID, token, a, PriorityPickerKeyboard(a.TaskID, o))
+		return b.showPicker(ctx, chatID, msgID, acct, a, PriorityPickerKeyboard(a.TaskID, o))
 	case KindPickDue:
-		return b.showPicker(ctx, chatID, msgID, token, a, DuePickerKeyboard(a.TaskID, o))
+		return b.showPicker(ctx, chatID, msgID, acct, a, DuePickerKeyboard(a.TaskID, o))
 	case KindSetStatus, KindSetPriority, KindSetDue, KindClearTags:
-		return b.SetField(ctx, chatID, msgID, token, a)
+		return b.SetField(ctx, chatID, msgID, acct, a)
 	case KindDone:
-		return b.Done(ctx, chatID, msgID, token, a)
+		return b.Done(ctx, chatID, msgID, acct, a)
 	case KindPromptField:
-		return b.PromptField(ctx, chatID, token, a)
+		return b.PromptField(ctx, chatID, acct, a)
 	case KindConfirmDelete:
-		return b.ConfirmDelete(ctx, chatID, msgID, token, a)
+		return b.ConfirmDelete(ctx, chatID, msgID, acct, a)
 	case KindDoDelete:
-		return b.DoDelete(ctx, chatID, msgID, token, a)
+		return b.DoDelete(ctx, chatID, msgID, acct, a)
 	case KindOverwrite, KindKeepTheirs:
-		return b.ResolveConflict(ctx, chatID, msgID, token, a)
+		return b.ResolveConflict(ctx, chatID, msgID, acct, a)
 	default:
 		return b.failInternal(ctx, chatID, errors.New("unhandled action kind"))
 	}
@@ -666,8 +675,8 @@ func shouldRouteReplyToHandler(replyFromID, botID int64) bool {
 }
 
 // showPicker swaps the keyboard on the card in place, keeping the card's text.
-func (b *Bot) showPicker(ctx context.Context, chatID, msgID int64, token string, a Action, kb [][]Button) error {
-	tasks, err := b.api.Get(ctx, token)
+func (b *Bot) showPicker(ctx context.Context, chatID, msgID int64, acct Account, a Action, kb [][]Button) error {
+	tasks, err := b.api.Get(ctx, acct)
 	if err != nil {
 		return b.fail(ctx, chatID, err)
 	}

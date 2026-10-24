@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+
+	"seshat/internal/task"
 )
 
 // Config is the bot's on-disk configuration. JSON rather than the server's YAML,
@@ -20,20 +22,30 @@ type Config struct {
 	// a due date. Absent means "+00:00".
 	UTCOffset string `json:"utc_offset"`
 	// Users maps a Telegram user id (as a JSON object key, hence string) to that
-	// user's seshat token. A map from day one even though every value is the same
-	// shared secret today, so Stage 2 (multi-user) is a config edit, not a code
-	// change.
-	Users map[string]string `json:"users"`
+	// user's seshat token and the key from their own client config.
+	Users map[string]userEntry `json:"users"`
 
 	offsetMinutes int
-	users         map[int64]string
+	users         map[int64]Account
+}
+
+type userEntry struct {
+	Token string `json:"token"`
+	Key   string `json:"key"`
+}
+
+// Account is one user of the bot, as LoadConfig checked it. It holds the key: never log one.
+type Account struct {
+	TelegramID int64
+	Token      string
+	Key        task.Key
 }
 
 func (c *Config) OffsetMinutes() int { return c.offsetMinutes }
 
-func (c *Config) TokenFor(userID int64) (string, bool) {
-	tok, ok := c.users[userID]
-	return tok, ok
+func (c *Config) AccountFor(userID int64) (Account, bool) {
+	a, ok := c.users[userID]
+	return a, ok
 }
 
 // parseUTCOffset parses "+HH:MM"/"-HH:MM" strictly into minutes east of UTC.
@@ -84,16 +96,16 @@ func DefaultConfigPath() string {
 func tooPermissive(mode os.FileMode) bool { return mode.Perm()&0o077 != 0 }
 
 // warnIfPermissive warns (does not refuse) on a group/world-readable config. It
-// holds two classes of secret: the bot token and every seshat token. Refusing to
-// start over a permission bit is hostile for a single-operator deployment; the
-// same split the server makes in main.go.
+// holds the bot token and every user's seshat token and key. Refusing to start
+// over a permission bit is hostile for a single-operator deployment; the same
+// split the server makes in main.go.
 func warnIfPermissive(path string) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return
 	}
 	if tooPermissive(info.Mode()) {
-		log.Printf("WARNING: config %s has mode %#o and contains the bot token and seshat tokens; run: chmod 600 %s",
+		log.Printf("WARNING: config %s has mode %#o and contains the bot token and its users' tokens and keys; run: chmod 600 %s",
 			path, info.Mode().Perm(), path)
 	}
 }
@@ -131,16 +143,20 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	c.offsetMinutes = off
 
-	c.users = make(map[int64]string, len(c.Users))
+	c.users = make(map[int64]Account, len(c.Users))
 	for k, v := range c.Users {
 		id, err := strconv.ParseInt(k, 10, 64)
 		if err != nil {
 			return nil, fmt.Errorf("config %s: users key %q is not a Telegram user id", path, k)
 		}
-		if v == "" {
+		if v.Token == "" {
 			return nil, fmt.Errorf("config %s: empty token for user %s", path, k)
 		}
-		c.users[id] = v
+		key, err := task.ParseKey(v.Key)
+		if err != nil {
+			return nil, fmt.Errorf(`config %s: user %s: "key" must be 64 hex characters: copy it from that user's config.json`, path, k)
+		}
+		c.users[id] = Account{TelegramID: id, Token: v.Token, Key: key}
 	}
 	return &c, nil
 }

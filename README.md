@@ -230,7 +230,9 @@ If the account has tasks and none of them opens with the config's `key`, every c
 reads them stops with an error and writes nothing.
 
 Your own machines hold the key and plaintext: the config file, the prompt block's cache under
-`~/.cache/seshat/`, and the shell history of `seshat add` and `update`.
+`~/.cache/seshat/`, and the shell history of `seshat add` and `update`. A Telegram bot you use
+holds your key too, so whoever runs it can read and change your tasks: see
+[`client/bot/README.md`](client/bot/README.md).
 
 ## Layout
 
@@ -273,6 +275,5 @@ a release, not before every commit.
 
 The server, the CLI and the TUI work, and a Telegram bot client (`client/bot/`) can capture,
 browse and edit tasks, and several users can share one server with fully isolated data. Not built
-yet: client-side caching and offline use, end-to-end encryption, and background
-refresh. Hierarchy is read-only in the TUI and the bot — you can see and edit a forest,
-but not restructure one.
+yet: client-side caching and offline use, and background refresh. Hierarchy is read-only in the
+TUI and the bot — you can see and edit a forest, but not restructure one.
