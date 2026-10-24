@@ -1,4 +1,5 @@
 const std = @import("std");
+const seal = @import("seal.zig");
 
 pub const Status = enum {
     todo,
@@ -43,14 +44,18 @@ pub const Meta = struct {
     version: u64 = 0,
 };
 
+// Why a payload did not read (schema/SCHEMA.md → Reading).
+pub const Unreadable = enum { not_ciphertext, does_not_decrypt, not_a_task };
+
 pub const Task = struct {
     id: []const u8,
     content: Content,
     meta: Meta,
-    // The raw payload when it did not decode; such a task can be deleted, never updated.
-    unreadable: ?[]const u8 = null,
+    // Set when the payload did not read; such a task can be deleted, never updated.
+    unreadable: ?Unreadable = null,
 
-    // `show --json`: `{id, content, meta}`, plus `unreadable` only when it is set.
+    // `show --json`: `{id, content, meta}`, plus the reason's tag as `unreadable` only when
+    // it is set.
     pub fn jsonStringify(self: Task, jw: anytype) !void {
         try jw.beginObject();
         try jw.objectField("id");
@@ -59,9 +64,9 @@ pub const Task = struct {
         try jw.write(self.content);
         try jw.objectField("meta");
         try jw.write(self.meta);
-        if (self.unreadable) |raw| {
+        if (self.unreadable) |why| {
             try jw.objectField("unreadable");
-            try jw.write(raw);
+            try jw.write(why);
         }
         try jw.endObject();
     }
@@ -87,17 +92,34 @@ const PayloadIn = struct {
     completed_at: ?i64 = null,
 };
 
-// Decodes one task's payload by the reading rules of schema/SCHEMA.md. A payload that does
-// not decode gives an unreadable task; only OutOfMemory fails. The result's strings come
-// from `alloc`, except `id` and `unreadable`, which are the arguments themselves.
-pub fn fromWire(alloc: std.mem.Allocator, id: []const u8, version: u64, payload: []const u8) !Task {
-    const p = std.json.parseFromSliceLeaky(PayloadIn, alloc, payload, .{
+// Opens one task's payload under `key`, then decodes it. A payload that does not read gives
+// an unreadable task; only OutOfMemory fails.
+pub fn fromWire(alloc: std.mem.Allocator, key: [32]u8, id: []const u8, version: u64, payload: []const u8) !Task {
+    const plaintext = seal.open(alloc, key, id, payload) catch |err| return .{
+        .id = id,
+        .content = .{ .title = "" },
+        .meta = .{ .version = version },
+        .unreadable = switch (err) {
+            error.NotCiphertext => .not_ciphertext,
+            error.DoesNotDecrypt => .does_not_decrypt,
+            error.OutOfMemory => return error.OutOfMemory,
+        },
+    };
+    defer alloc.free(plaintext); // decodePayload copies every string it keeps
+    return decodePayload(alloc, id, version, plaintext);
+}
+
+// Decodes one plaintext payload by the reading rules of schema/SCHEMA.md; one that does not
+// decode gives a `not_a_task` task. Only OutOfMemory fails. The result's strings come from
+// `alloc`, except `id`, which is the argument itself.
+pub fn decodePayload(alloc: std.mem.Allocator, id: []const u8, version: u64, plaintext: []const u8) !Task {
+    const p = std.json.parseFromSliceLeaky(PayloadIn, alloc, plaintext, .{
         .ignore_unknown_fields = true,
         .duplicate_field_behavior = .use_last,
         .allocate = .alloc_always,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .id = id, .content = .{ .title = "" }, .meta = .{ .version = version }, .unreadable = payload },
+        else => return .{ .id = id, .content = .{ .title = "" }, .meta = .{ .version = version }, .unreadable = .not_a_task },
     };
     return .{
         .id = id,
@@ -141,7 +163,9 @@ pub fn encodePayload(alloc: std.mem.Allocator, t: Task) ![]u8 {
     return aw.toOwnedSlice();
 }
 
-test "a payload round trips through encodePayload and fromWire" {
+const test_key: [32]u8 = @splat(7);
+
+test "a payload round trips through encodePayload, seal and fromWire" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -151,9 +175,8 @@ test "a payload round trips through encodePayload and fromWire" {
         .content = .{ .title = "t \"quoted\"", .status = .done, .priority = .high, .child_ids = &kids, .due_at = 5 },
         .meta = .{ .created_at = 1, .updated_at = 2, .completed_at = 2, .version = 3 },
     };
-    const payload = try encodePayload(a, in);
-    try std.testing.expect(payload[0] == '{');
-    const out = try fromWire(a, "A", 3, payload);
+    const payload = try seal.seal(a, test_key, @splat(1), "A", try encodePayload(a, in));
+    const out = try fromWire(a, test_key, "A", 3, payload);
     try std.testing.expect(out.unreadable == null);
     try std.testing.expectEqualStrings("t \"quoted\"", out.content.title);
     try std.testing.expectEqual(Status.done, out.content.status);
@@ -162,26 +185,42 @@ test "a payload round trips through encodePayload and fromWire" {
     try std.testing.expectEqual(in.meta, out.meta);
 }
 
-test "a payload that is not an object is unreadable and keeps its text" {
+test "fromWire says why a payload is unreadable" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    for ([_][]const u8{ "null", "[]", "\"title\"", "not json" }) |raw| {
-        const t = try fromWire(arena.allocator(), "A", 4, raw);
-        try std.testing.expectEqualStrings(raw, t.unreadable.?);
+    const a = arena.allocator();
+    const not_json = try seal.seal(a, test_key, @splat(1), "A", "not json");
+    const cases = [_]struct { key: [32]u8, payload: []const u8, why: Unreadable }{
+        .{ .key = test_key, .payload = "{\"title\":\"plaintext\"}", .why = .not_ciphertext },
+        .{ .key = @splat(8), .payload = not_json, .why = .does_not_decrypt },
+        .{ .key = test_key, .payload = not_json, .why = .not_a_task },
+    };
+    for (cases) |c| {
+        const t = try fromWire(a, c.key, "A", 4, c.payload);
+        try std.testing.expectEqual(c.why, t.unreadable.?);
         try std.testing.expectEqual(@as(u64, 4), t.meta.version);
     }
 }
 
-test "show --json adds the raw payload of an unreadable task only" {
+test "a plaintext that is not an object is not a task" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "null", "[]", "\"title\"", "not json" }) |raw| {
+        const t = try decodePayload(arena.allocator(), "A", 4, raw);
+        try std.testing.expectEqual(Unreadable.not_a_task, t.unreadable.?);
+    }
+}
+
+test "show --json adds the reason's tag of an unreadable task only" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var out: std.Io.Writer.Allocating = .init(arena.allocator());
     var w = std.json.Stringify{ .writer = &out.writer, .options = .{} };
     try w.write([_]Task{
         .{ .id = "A", .content = .{ .title = "t" }, .meta = .{} },
-        .{ .id = "B", .content = .{ .title = "" }, .meta = .{}, .unreadable = "not json" },
+        .{ .id = "B", .content = .{ .title = "" }, .meta = .{}, .unreadable = .does_not_decrypt },
     });
     const s = out.written();
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, s, "\"unreadable\""));
-    try std.testing.expect(std.mem.indexOf(u8, s, "\"unreadable\":\"not json\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "\"unreadable\":\"does_not_decrypt\"") != null);
 }

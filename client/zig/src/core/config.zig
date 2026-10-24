@@ -19,6 +19,16 @@ pub fn parseUtcOffset(s: []const u8) OffsetError!i32 {
     return sign * total;
 }
 
+pub const KeyError = error{BadKey};
+
+// The account key (schema/SCHEMA.md → Encryption): exactly 64 hex characters, in either case.
+pub fn parseKey(s: []const u8) KeyError![32]u8 {
+    var key: [32]u8 = undefined;
+    if (s.len != 2 * key.len) return error.BadKey;
+    _ = std.fmt.hexToBytes(&key, s) catch return error.BadKey;
+    return key;
+}
+
 pub const Config = struct {
     url: []const u8,
     secret: []const u8,
@@ -31,6 +41,10 @@ pub const Config = struct {
     // Derived from utc_offset by load(). A value supplied directly in JSON is
     // always overwritten — utc_offset is the single source of truth.
     offset_minutes: i32 = 0,
+    // Required: the account key, which the client never writes, prints or sends.
+    key: []const u8 = "",
+    // Derived from key by load(), and overwritten like offset_minutes.
+    key_bytes: [32]u8 = @splat(0),
 
     pub fn loadFromSlice(allocator: std.mem.Allocator, content: []const u8, home: []const u8) !std.json.Parsed(Config) {
         var result = try std.json.parseFromSlice(Config, allocator, content, .{
@@ -42,6 +56,7 @@ pub const Config = struct {
         // Before the cache_dir fixup: nothing outside the JSON arena is allocated yet,
         // so errdefer alone is a complete cleanup.
         result.value.offset_minutes = try parseUtcOffset(result.value.utc_offset);
+        result.value.key_bytes = try parseKey(result.value.key);
 
         if (std.mem.eql(u8, result.value.cache_dir, "")) {
             result.value.cache_dir = try std.fs.path.join(result.arena.allocator(), &.{ home, ".cache", "seshat" });
@@ -86,6 +101,14 @@ test "parseUtcOffset accepts well-formed offsets" {
     try std.testing.expectEqual(@as(i32, -840), try parseUtcOffset("-14:00"));
 }
 
+// The vectors (schema_test.zig) read their mixed-case key through parseKey.
+test "parseKey refuses anything but 64 hex characters" {
+    const lower = "0a" ** 32;
+    for ([_][]const u8{ "", lower[0..63], lower ++ "0", lower[0..63] ++ "z" }) |s| {
+        try std.testing.expectError(error.BadKey, parseKey(s));
+    }
+}
+
 test "parseUtcOffset rejects malformed offsets" {
     const bad = [_][]const u8{
         "Europe/Moscow", "03:00", "+3:00", "+03:0", "+03:60",
@@ -96,44 +119,60 @@ test "parseUtcOffset rejects malformed offsets" {
     }
 }
 
+// The smallest config that loads, less its closing brace.
+const minimal = "{\"url\":\"http://x\",\"secret\":\"s\",\"key\":\"" ++ "0a" ** 32 ++ "\"";
+
+test "loadFromSlice derives key_bytes, and refuses an absent key" {
+    const a = std.testing.allocator;
+    var d = try Config.loadFromSlice(a, minimal ++ "}", "/home/u");
+    defer d.deinit();
+    try std.testing.expectEqual(@as([32]u8, @splat(0x0a)), d.value.key_bytes);
+
+    var o = try Config.loadFromSlice(a, minimal ++ ",\"key_bytes\":[" ++ "1," ** 31 ++ "1]}", "/home/u");
+    defer o.deinit();
+    try std.testing.expectEqual(@as([32]u8, @splat(0x0a)), o.value.key_bytes);
+
+    try std.testing.expectError(error.BadKey, Config.loadFromSlice(a, "{\"url\":\"http://x\",\"secret\":\"s\"}", "/home/u"));
+}
+
 test "loadFromSlice derives offset_minutes and rejects a malformed offset" {
     const a = std.testing.allocator;
 
-    var d = try Config.loadFromSlice(a, "{\"url\":\"http://x\",\"secret\":\"s\"}", "/home/u");
+    var d = try Config.loadFromSlice(a, minimal ++ "}", "/home/u");
     defer d.deinit();
     try std.testing.expectEqualStrings("+00:00", d.value.utc_offset);
     try std.testing.expectEqual(@as(i32, 0), d.value.offset_minutes);
 
-    var e = try Config.loadFromSlice(a, "{\"url\":\"http://x\",\"secret\":\"s\",\"utc_offset\":\"+03:00\"}", "/home/u");
+    var e = try Config.loadFromSlice(a, minimal ++ ",\"utc_offset\":\"+03:00\"}", "/home/u");
     defer e.deinit();
     try std.testing.expectEqual(@as(i32, 180), e.value.offset_minutes);
 
     // The spec's headline invariant: malformed is a hard error, never a silent 0.
     try std.testing.expectError(
         error.BadOffset,
-        Config.loadFromSlice(a, "{\"url\":\"http://x\",\"secret\":\"s\",\"utc_offset\":\"Europe/Moscow\"}", "/home/u"),
+        Config.loadFromSlice(a, minimal ++ ",\"utc_offset\":\"Europe/Moscow\"}", "/home/u"),
     );
 }
 
 test "loadFromSlice ignores an offset_minutes supplied directly in JSON" {
     const a = std.testing.allocator;
-    var d = try Config.loadFromSlice(a, "{\"url\":\"http://x\",\"secret\":\"s\",\"utc_offset\":\"+03:00\",\"offset_minutes\":-999}", "/home/u");
+    var d = try Config.loadFromSlice(a, minimal ++ ",\"utc_offset\":\"+03:00\",\"offset_minutes\":-999}", "/home/u");
     defer d.deinit();
     try std.testing.expectEqual(@as(i32, 180), d.value.offset_minutes);
 }
 
 test "config defaults timeout_ms to 10000 and parses an override" {
     const a = std.testing.allocator;
-    var d = try Config.loadFromSlice(a, "{\"url\":\"http://x\",\"secret\":\"s\"}", "/home/u");
+    var d = try Config.loadFromSlice(a, minimal ++ "}", "/home/u");
     defer d.deinit();
     try std.testing.expectEqual(@as(u32, 10_000), d.value.timeout_ms);
 
-    var o = try Config.loadFromSlice(a, "{\"url\":\"http://x\",\"secret\":\"s\",\"timeout_ms\":1500}", "/home/u");
+    var o = try Config.loadFromSlice(a, minimal ++ ",\"timeout_ms\":1500}", "/home/u");
     defer o.deinit();
     try std.testing.expectEqual(@as(u32, 1500), o.value.timeout_ms);
 
     // 0 is a documented opt-out, not an error.
-    var z = try Config.loadFromSlice(a, "{\"url\":\"http://x\",\"secret\":\"s\",\"timeout_ms\":0}", "/home/u");
+    var z = try Config.loadFromSlice(a, minimal ++ ",\"timeout_ms\":0}", "/home/u");
     defer z.deinit();
     try std.testing.expectEqual(@as(u32, 0), z.value.timeout_ms);
 }
@@ -141,7 +180,7 @@ test "config defaults timeout_ms to 10000 and parses an override" {
 // max_lines was deleted; an existing config.json that still carries it must keep loading.
 test "config still loads when a stale max_lines key is present" {
     const a = std.testing.allocator;
-    var d = try Config.loadFromSlice(a, "{\"url\":\"http://x\",\"secret\":\"s\",\"max_lines\":7}", "/home/u");
+    var d = try Config.loadFromSlice(a, minimal ++ ",\"max_lines\":7}", "/home/u");
     defer d.deinit();
     try std.testing.expectEqualStrings("http://x", d.value.url);
     try std.testing.expectEqual(@as(u32, 10_000), d.value.timeout_ms);

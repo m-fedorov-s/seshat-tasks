@@ -106,6 +106,8 @@ pub const Event = union(enum) {
     not_found,
     request_failed: []const u8,
     editor_returned: ?[]const u8,
+    // A fetch returned tasks and none of them opens with the key: the session ends.
+    no_task_opens,
 };
 
 pub const Model = struct {
@@ -162,6 +164,8 @@ pub const Model = struct {
     in_flight: InFlight = .none,
     status_buf: std.ArrayList(u8) = .empty,
     load_failed: bool = false,
+    // Set by `no_task_opens`; `app.run` returns error.NoTaskOpens on the quit that follows.
+    no_task_opens: bool = false,
     pane_open: bool = false,
     scroll_top: usize = 0,
     viewport: Viewport = .{},
@@ -293,7 +297,7 @@ pub const Model = struct {
                 .scheduled_at = src.content.scheduled_at,
             },
             .meta = src.meta,
-            .unreadable = if (src.unreadable) |raw| try a.dupe(u8, raw) else null,
+            .unreadable = src.unreadable,
         };
 
         // Build the new Index BEFORE anything old is torn down. Its maps use gpa
@@ -470,6 +474,11 @@ fn retractStatus(m: *Model) void {
 // reason `Mode` is a single tagged union: the mode is what decides what a key
 // means, so there is exactly one place per mode where its key map lives.
 pub fn update(allocator: std.mem.Allocator, m: *Model, ev: Event) !Command {
+    // The stop ends the session from any mode, before any task reaches the model.
+    if (ev == .no_task_opens) {
+        m.no_task_opens = true;
+        return .quit;
+    }
     // A status message is TRANSIENT — see `retractStatus`. Taken back BEFORE the
     // key is dispatched, so a handler that writes a new one wins.
     if (ev == .key) retractStatus(m);
@@ -915,6 +924,7 @@ const Prompt = enum { add, filter };
 // guarded since task 14, now reachable from two more keys.
 fn openPrompt(m: *Model, which: Prompt) !void {
     if (try refuseIfBusy(m)) return;
+    if (which == .add and try refuseIfNotLoaded(m)) return;
     // Built BEFORE the old mode is dropped, so a failed allocation leaves the
     // model exactly as it was. Nothing below can fail, so `le` is never stranded
     // unowned. Same shape as `openEditor`.
@@ -1015,6 +1025,8 @@ fn addMode(m: *Model, le: *editors.LineEditor, ev: Event) !Command {
 // deliberately a no-op for exactly this reason).
 fn submitAdd(m: *Model, le: *editors.LineEditor) !Command {
     if (try refuseIfBusy(m)) return .none;
+    // Again here: the prompt may have been open when the load failed.
+    if (try refuseIfNotLoaded(m)) return .none;
     const typed = std.mem.trim(u8, le.text(), " \t");
     edit.validate(.{ .title = typed }) catch |err| switch (err) {
         error.EmptyTitle => {
@@ -1147,6 +1159,15 @@ fn fieldMode(allocator: std.mem.Allocator, m: *Model, f: FieldId, ev: Event) !Co
 fn refuseIfBusy(m: *Model) !bool {
     if (m.in_flight == .none) return false;
     try m.setStatus("still saving…", .{});
+    return true;
+}
+
+// Nothing is created until a load has succeeded: under a wrong key, that task would be the
+// first that opens, and the stop would never fire again. Every other write needs a cursor
+// task, which a failed initial load cannot provide.
+fn refuseIfNotLoaded(m: *Model) !bool {
+    if (!m.load_failed) return false;
+    try m.setStatus("tasks have not loaded — press R", .{});
     return true;
 }
 
@@ -1379,6 +1400,7 @@ fn commitEdit(m: *Model, e: *Editing) !Command {
 // The tail every commit shares, whichever editor produced the patch: validate,
 // take ownership of the borrowed strings, move the editor into `in_flight`, emit.
 fn finishCommit(m: *Model, e: *Editing, patch: *edit.Patch, target: Task) !Command {
+    if (try refuseIfUnreadable(m, target)) return .none;
     // Validate against a preview whose strings still borrow the editor buffer —
     // `validate` only reads, and a rejection then costs nothing to undo.
     edit.validate(edit.applyPatch(target.content, patch.*)) catch |err| switch (err) {
@@ -2616,6 +2638,31 @@ test "conflict ALSO reopens the editor and applies the server's version" {
     try std.testing.expect(std.mem.indexOf(u8, h.m.status(), "changed on the server") != null);
 }
 
+// A 409 that turns the task unreadable must not let "reapply" overwrite it.
+test "reapplying after a conflict refuses a task that no longer opens" {
+    const a = std.testing.allocator;
+    var tasks = [_]Task{t("a", .medium, .todo, null, &.{})};
+    tasks[0].meta.version = 7;
+    var h: TestHarness = undefined;
+    try h.setup(a, &tasks);
+    defer h.deinit();
+    try h.key(.enter);
+    try h.key(.enter);
+    try h.key(.{ .char = 'X' });
+    try h.key(.enter);
+    try std.testing.expect(h.last == .commit);
+
+    var fresh = [_]Task{t("a", .medium, .todo, null, &.{})};
+    fresh[0].meta.version = 9;
+    fresh[0].content.title = "";
+    fresh[0].unreadable = .does_not_decrypt;
+    try h.send(.{ .conflict = &fresh });
+    try h.key(.enter);
+
+    try std.testing.expect(h.last == .none);
+    try std.testing.expect(std.mem.indexOf(u8, h.m.status(), "unreadable") != null);
+}
+
 // FINAL REVIEW, finding 1 (CRITICAL). `.conflict` restores the editor and THEN
 // merges + recomputes — and `recompute` re-resolves the cursor, moving it off the
 // conflicting task the moment that task stops matching the active filter. The
@@ -2787,6 +2834,40 @@ test "a failed INITIAL load sets load_failed; R retries and clears it" {
     var tasks = [_]Task{t("a", .high, .todo, null, &.{})};
     _ = try update(a, &m, .{ .tasks_loaded = &tasks });
     try std.testing.expect(!m.load_failed);
+}
+
+test "no_task_opens sets the flag and quits" {
+    const a = std.testing.allocator;
+    var m: Model = undefined;
+    try m.init(a, NOW, 0);
+    defer m.deinit();
+    m.in_flight = .refresh;
+    try std.testing.expect(try update(a, &m, .no_task_opens) == .quit);
+    try std.testing.expect(m.no_task_opens);
+}
+
+test "after a failed initial load, a creates nothing" {
+    const a = std.testing.allocator;
+    var m: Model = undefined;
+    try m.init(a, NOW, 0);
+    defer m.deinit();
+    m.in_flight = .refresh;
+    _ = try update(a, &m, .{ .request_failed = "server did not respond within 10 s" });
+    for ("anew") |c| try std.testing.expect(try update(a, &m, .{ .key = .{ .char = c } }) == .none);
+    try std.testing.expect(try update(a, &m, .{ .key = .enter }) == .none);
+    try std.testing.expect(m.mode == .list);
+}
+
+test "an add prompt open when the initial load fails creates nothing" {
+    const a = std.testing.allocator;
+    var m: Model = undefined;
+    try m.init(a, NOW, 0);
+    defer m.deinit();
+    m.mode = .{ .add = try editors.LineEditor.init(a, "new") };
+    m.in_flight = .refresh;
+    _ = try update(a, &m, .{ .request_failed = "server did not respond within 10 s" });
+    try std.testing.expect(try update(a, &m, .{ .key = .enter }) == .none);
+    try std.testing.expectEqualStrings("tasks have not loaded — press R", m.status());
 }
 
 // THE BUG behind "R did nothing, no matter how many times". The retry itself was
@@ -3159,12 +3240,12 @@ test "an unreadable task refuses space and every editor, but not x" {
     const a = std.testing.allocator;
     var broken = t("u", .none, .todo, null, &.{});
     broken.content.title = "";
-    broken.unreadable = "not json";
+    broken.unreadable = .not_a_task;
     var tasks = [_]Task{broken};
     var h: TestHarness = undefined;
     try h.setup(a, &tasks);
     defer h.deinit();
-    try std.testing.expectEqualStrings("not json", h.m.tasks[0].unreadable.?);
+    try std.testing.expectEqual(taskmod.Unreadable.not_a_task, h.m.tasks[0].unreadable.?);
 
     try h.key(.{ .char = ' ' });
     try std.testing.expect(h.last == .none);

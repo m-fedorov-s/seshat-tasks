@@ -102,6 +102,16 @@ pub fn unreachableSet(a: std.mem.Allocator, tasks: []const Task) !std.StringHash
     return out;
 }
 
+// The stop of schema/SCHEMA.md → Encryption: the account has tasks and none of them opens. A
+// task opens if it is readable or decrypts but is not a task: either proves the key.
+pub fn noTaskOpens(tasks: []const Task) bool {
+    for (tasks) |t| {
+        const why = t.unreadable orelse return false;
+        if (why == .not_a_task) return false;
+    }
+    return tasks.len > 0;
+}
+
 pub const Kind = enum { dangling, duplicate, multi_parent, @"unreachable", unreadable, blank_title };
 
 // `ids` is [parent, child] for dangling and duplicate, else [task].
@@ -199,9 +209,23 @@ test "problems reports an unreadable task and a blank title, but not both for on
     blank.content.title = " ";
     var broken = task("U", &.{});
     broken.content.title = "";
-    broken.unreadable = "not json";
+    broken.unreadable = .not_a_task;
     const found = try problems(arena.allocator(), &.{ blank, broken });
     try std.testing.expectEqual(@as(usize, 2), found.len);
     try std.testing.expectEqual(Kind.blank_title, found[0].kind);
     try std.testing.expectEqual(Kind.unreadable, found[1].kind);
+}
+
+test "noTaskOpens holds only when the account has tasks and none opens" {
+    const readable = task("R", &.{});
+    var foreign = task("F", &.{});
+    foreign.unreadable = .does_not_decrypt;
+    var plain = task("P", &.{});
+    plain.unreadable = .not_ciphertext;
+    var not_a_task = task("N", &.{});
+    not_a_task.unreadable = .not_a_task;
+    try std.testing.expect(!noTaskOpens(&.{}));
+    try std.testing.expect(noTaskOpens(&.{ foreign, plain }));
+    try std.testing.expect(!noTaskOpens(&.{ foreign, readable, plain }));
+    try std.testing.expect(!noTaskOpens(&.{ foreign, not_a_task, plain }));
 }

@@ -10,6 +10,9 @@ unset SESHAT_BIND SESHAT_PORT SESHAT_DATA_FILE SESHAT_RATE_LIMIT SESHAT_ADMIN_TO
 root=$(cd "$(dirname "$0")/.." && pwd)
 port=8811
 admin=integration-admin-token-integration-admin-token     # >= 32 chars
+# Account keys, public on purpose like $admin. other_key seals tasks that `key` cannot open.
+key=0bb83e83d78faa605cb4f3784723f568c95eb51ec55a4ae8a13ce0808f5012c1
+other_key=fd65281455a76b0c6df86527fb5c084fd47ddf7bf176f007109ed58c9d9885cc
 tmp=$(mktemp -d)
 pid=""
 cleanup() {
@@ -164,12 +167,18 @@ token=$(printf '%s' "$resp" | sed -n 's/.*"token":"\([0-9a-f]\{64\}\)".*/\1/p')
 
 # Written only now: the client authenticates as the user, not as the admin.
 cat > "$tmp/client.json" <<EOF
-{"url": "http://127.0.0.1:$port", "secret": "$token", "utc_offset": "+03:00"}
+{"url": "http://127.0.0.1:$port", "secret": "$token", "key": "$key", "utc_offset": "+03:00"}
 EOF
 
 echo "seeding fixture through the API..."
-"$tmp/seshat-seed" -url "http://127.0.0.1:$port" -token "$token" "$tmp/fixture.json" \
+"$tmp/seshat-seed" -url "http://127.0.0.1:$port" -token "$token" -key "$key" "$tmp/fixture.json" \
   || { echo "FAIL: seeding"; cat "$tmp/server.log"; exit 1; }
+
+raw=$(curl -fsS -H "Authorization: $token" "http://127.0.0.1:$port/api/tasks/get")
+sealed=$(grep -o '"payload":"e1:' <<<"$raw" | wc -l)
+[ "$sealed" -eq 2000 ] || { echo "FAIL: the server holds $sealed sealed payloads, not 2000"; exit 1; }
+[[ $raw != *"integration fixture task"* ]] || { echo "FAIL: a title reached the server in plaintext"; exit 1; }
+echo "PASS: the server holds 2000 sealed payloads and none of the fixture's text"
 
 # Guard against the fixture silently shrinking below the pipe buffer over time (e.g. a
 # future edit trims the task count). If the unpiped output doesn't comfortably exceed the
@@ -354,6 +363,22 @@ done_json=$(c show --json --filter tag:writecheck)
 [[ $done_json =~ \"completed_at\":[0-9]+ ]] || { echo "FAIL: done set no completed_at: $done_json"; exit 1; }
 echo "PASS: add writes a canonical id at version 1; done writes version 2 with completed_at"
 
+# --- E2E step 2: a key that opens none of the account's tasks --------------------------
+printf '{"url": "http://127.0.0.1:%s", "secret": "%s", "key": "%s"}\n' "$port" "$token" "$other_key" > "$tmp/wrong.json"
+total=$(( $(curl -fsS -H "Authorization: $token" "http://127.0.0.1:$port/api/tasks/get" | grep -o '"payload":' | wc -l) ))
+set +e
+out=$(SESHAT_CONFIG="$tmp/wrong.json" "$bin" show 2>"$tmp/wrong.err"); code=$?
+set -e
+[ "$code" -eq 1 ] && [ -z "$out" ] \
+  && [ "$(cat "$tmp/wrong.err")" = "none of this account's tasks opens with the key in config.json (tasks: $total)" ] \
+  || { echo "FAIL: show under another key exited $code, with stderr:"; cat "$tmp/wrong.err"; exit 1; }
+set +e
+SESHAT_CONFIG="$tmp/wrong.json" "$bin" add "wrong key write" 2>/dev/null; code=$?
+set -e
+[ "$code" -eq 1 ] || { echo "FAIL: add under another key exited $code"; exit 1; }
+[[ $(c show --flat) != *"wrong key write"* ]] || { echo "FAIL: add under another key wrote a task"; exit 1; }
+echo "PASS: under another key, show and add stop with the task count and write nothing"
+
 # --- seshat check, on a clean forest and on a broken one -------------------------------
 set +e
 check_out=$(c check); code=$?
@@ -365,7 +390,7 @@ echo "PASS: check exits 0 and prints nothing on the imported fixture"
 resp=$(curl -fsS -X POST -H "Authorization: $admin" "http://127.0.0.1:$port/api/admin/users/add") \
   || { echo "FAIL: users/add for the broken user"; exit 1; }
 token2=$(printf '%s' "$resp" | sed -n 's/.*"token":"\([0-9a-f]\{64\}\)".*/\1/p')
-printf '{"url": "http://127.0.0.1:%s", "secret": "%s"}\n' "$port" "$token2" > "$tmp/broken.json"
+printf '{"url": "http://127.0.0.1:%s", "secret": "%s", "key": "%s"}\n' "$port" "$token2" "$key" > "$tmp/broken.json"
 b() { SESHAT_CONFIG="$tmp/broken.json" "$bin" "$@"; }
 cat > "$tmp/broken-fixture.json" <<'EOF'
 {"tasks": [
@@ -380,8 +405,11 @@ cat > "$tmp/broken-fixture.json" <<'EOF'
   {"id": "s", "content": {"title": "shared task", "status": "todo", "priority": "none", "child_ids": []}, "meta": {}}
 ]}
 EOF
-"$tmp/seshat-seed" -url "http://127.0.0.1:$port" -token "$token2" "$tmp/broken-fixture.json" 2>/dev/null \
+"$tmp/seshat-seed" -url "http://127.0.0.1:$port" -token "$token2" -key "$key" "$tmp/broken-fixture.json" 2>/dev/null \
   || { echo "FAIL: seeding the broken forest"; cat "$tmp/server.log"; exit 1; }
+printf '{"tasks": [{"id": "o", "content": {"title": "under another key"}, "meta": {}}]}\n' > "$tmp/other-fixture.json"
+"$tmp/seshat-seed" -url "http://127.0.0.1:$port" -token "$token2" -key "$other_key" "$tmp/other-fixture.json" 2>/dev/null \
+  || { echo "FAIL: seeding a task under another key"; exit 1; }
 curl -fsS -H "Authorization: $token2" -d '{"create":[{"id":"7ZZZZZZZZZZZZZZZZZZZZZZZZZ","payload":"not json"}]}' \
   "http://127.0.0.1:$port/api/tasks/write" >/dev/null || { echo "FAIL: writing an unreadable payload"; exit 1; }
 
@@ -397,11 +425,12 @@ check_out=$(b check); code=$?
 set -e
 [ "$code" -eq 1 ] || { echo "FAIL: check on a broken forest exited $code"; exit 1; }
 for want in '^dangling #[0-9a-z]* dangling holder -> #[0-9a-z]*$' '^multi_parent #[0-9a-z]* shared task$' \
-  '^unreachable #[0-9a-z]* cycle a$' '^unreachable #[0-9a-z]* cycle b$' '^unreadable #[0-9a-z]* not json$'; do
+  '^unreachable #[0-9a-z]* cycle a$' '^unreachable #[0-9a-z]* cycle b$' \
+  '^unreadable #[0-9a-z]* does not decrypt with this key$' '^unreadable #[0-9a-z]* not seshat ciphertext$'; do
   grep -q "$want" <<<"$check_out" || { echo "FAIL: check printed no line matching $want:"; echo "$check_out"; exit 1; }
 done
-[ "$(wc -l <<<"$check_out")" -eq 5 ] || { echo "FAIL: check printed more than the five problems:"; echo "$check_out"; exit 1; }
-echo "PASS: check exits 1 naming the dangling id, the task in two lists, the cycle and the unreadable task"
+[ "$(wc -l <<<"$check_out")" -eq 6 ] || { echo "FAIL: check printed more than the six problems:"; echo "$check_out"; exit 1; }
+echo "PASS: check exits 1 naming the dangling id, the task in two lists, the cycle and both unreadable tasks with their reasons"
 
 json=$(b show --json --flat)
 idof() { printf '%s' "$json" | grep -o "\"id\":\"[0-9A-Z]*\",\"content\":{\"title\":\"$1\"" | sed 's/"id":"\([0-9A-Z]*\)".*/\1/'; }
@@ -423,5 +452,5 @@ b delete '#zzzzzz'
 set +e
 check_out=$(b check)
 set -e
-[[ $check_out != *unreadable* ]] || { echo "FAIL: the unreadable task survived its delete: $check_out"; exit 1; }
+[[ $check_out != *"not seshat ciphertext"* ]] || { echo "FAIL: the unreadable task survived its delete: $check_out"; exit 1; }
 echo "PASS: an unreadable task is deleted by its handle"

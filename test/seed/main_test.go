@@ -21,21 +21,28 @@ func TestImportGivesFreshIDsAndRewritesChildIDs(t *testing.T) {
 			ChildIDs: []string{"01BBBBBBBBBBBBBBBBBBBBBBBB", "GHOST"}}, Meta: task.Meta{CreatedAt: 10, UpdatedAt: 20, Version: 7}},
 		{ID: "01BBBBBBBBBBBBBBBBBBBBBBBB", Content: task.Content{Title: "child"}},
 	}
-	got := importTasks(old)
+	k := task.Key{1}
+	got := importTasks(old, k)
 	if len(got) != 2 {
 		t.Fatalf("creates = %+v", got)
 	}
+	var read []task.Task
 	for _, c := range got {
 		if u, err := ulid.ParseStrict(c.ID); err != nil || u.String() != c.ID || c.ID == old[0].ID || c.ID == old[1].ID {
 			t.Errorf("id %q is not a fresh canonical id", c.ID)
 		}
+		p, err := task.Open(k, c.ID, c.Payload)
+		if err != nil {
+			t.Fatalf("%s does not open under its new id: %v", c.ID, err)
+		}
+		read = append(read, task.FromWire(wire.Task{ID: c.ID, Version: 1, Payload: p}))
 	}
-	parent := task.FromWire(wire.Task{ID: got[0].ID, Version: 1, Payload: got[0].Payload})
+	parent := read[0]
 	if !slices.Equal(parent.Content.ChildIDs, []string{got[1].ID, "GHOST"}) {
 		t.Errorf("child_ids = %v, want [%s GHOST]", parent.Content.ChildIDs, got[1].ID)
 	}
-	if parent.Content.Title != "parent" || parent.Meta.CreatedAt != 10 || parent.Meta.UpdatedAt != 20 {
-		t.Errorf("payload lost the content or the timestamps: %+v", parent)
+	if parent.Content.Title != "parent" || parent.Meta.CreatedAt != 10 || parent.Meta.UpdatedAt != 20 || read[1].Content.Title != "child" {
+		t.Errorf("payload lost the content or the timestamps: %+v", read)
 	}
 }
 

@@ -34,8 +34,8 @@ directory under `/tmp`.
   bodies of the task endpoints, shared by the server, the bot and `test/seed`. `State` and
   `CurrentDataFormatVersion` stay in `server/`: on-disk concerns, not part of the wire contract.
 - `internal/task/` — the client side of the task model, shared by the bot and `test/seed`: the
-  payload codec and the rules of `schema/SCHEMA.md`. The server must not import it; a server test
-  checks.
+  payload codec, its cipher (`seal.go`) and the rules of `schema/SCHEMA.md`. The server must not
+  import it; a server test checks.
 - `server/` — the Go HTTP server (`package main`): per-user task stores in memory, persisted in
   one bbolt file; it never reads a payload. Endpoints: `/api/tasks/{get,write}` and
   `/api/admin/users/{add,list,delete}`. Config keys, `SESHAT_*` variables, defaults: `README.md`.
@@ -63,11 +63,12 @@ directory under `/tmp`.
 ## Task model
 
 A task on the wire is `{ id, version, payload }`: a random id the client chooses, a version the
-server sets, and a payload the server never reads. The payload is plaintext JSON for now: the
-user's fields (title, description, status, priority, tags, due and scheduled dates, and
-`child_ids`, ordered subtask ids) and the three timestamps. The clients do what the server no
-longer does: validation, timestamps and the tree edits, and nothing refuses a broken forest.
-Fields, reading and writing rules: `schema/SCHEMA.md`.
+server sets, and a payload the server never reads. The payload holds the user's fields (title,
+description, status, priority, tags, due and scheduled dates, and `child_ids`, ordered subtask
+ids) and the three timestamps, as JSON that the client pads and seals under a per-user key held
+in the client config, which the server never sees (`SCHEMA.md` → Encryption). The clients do
+what the server no longer does: validation, timestamps and the tree edits, and nothing refuses a
+broken forest. Fields, reading and writing rules: `schema/SCHEMA.md`.
 
 ## Conventions
 

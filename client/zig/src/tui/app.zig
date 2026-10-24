@@ -180,6 +180,8 @@ fn perform(a: std.mem.Allocator, client: *api.Client, job: Job, cmd: std.meta.Ta
 // server at all, so `lastError()` would be stale or empty; those get the error
 // name instead, formatted into the request arena.
 fn failEvent(a: std.mem.Allocator, client: *api.Client, err: anyerror) model.Event {
+    if (err == error.NoTaskOpens) return .no_task_opens;
+    if (err == error.EntropyUnavailable) return .{ .request_failed = "could not seal: the system gave no randomness" };
     if (err == error.ApiFailed) {
         if (client.lastError()) |e| return .{ .request_failed = e.message };
     }
@@ -884,6 +886,8 @@ pub fn run(
         render.draw(vx.window(), &m);
         try vx.render(tty.writer());
     }
+    // The deferred teardown restores the terminal before `main.zig` prints the message.
+    if (m.no_task_opens) return error.NoTaskOpens;
 }
 
 test {

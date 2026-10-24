@@ -90,8 +90,9 @@ curl -sS -X POST -H @"$HOME/.config/seshat/admin.hdr" http://127.0.0.1:8799/api/
 
 The answer is `{"id":"…","token":"…"}`. The token is shown once: the server keeps only a hash,
 there is no recovery, and **a lost token is lost data**. It goes into that user's client config
-as `secret`, with `url` set to your proxy's public address (or `http://127.0.0.1:8799` on this
-machine). The root [`README.md`](../README.md) covers the client and the rest of the admin API.
+as `secret`, next to a `key` made once for the account, with `url` set to your proxy's public
+address (or `http://127.0.0.1:8799` on this machine). The root [`README.md`](../README.md) covers
+the client, its `key` and the rest of the admin API.
 
 ### 4. The Telegram bot (optional)
 

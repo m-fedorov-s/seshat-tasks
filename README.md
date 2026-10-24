@@ -92,6 +92,7 @@ place, may quote part of what you typed.
 {
   "url": "http://localhost:8799",
   "secret": "<the token you were given>",
+  "key": "<your account's key: 64 hex characters>",
   "utc_offset": "+02:00",
   "timeout_ms": 10000
 }
@@ -99,6 +100,12 @@ place, may quote part of what you typed.
 
 `secret` is the per-user token — you'll get one from the admin API once the server is running
 — see just below step 4; the field name is unchanged, its meaning is now per user.
+
+`key` encrypts your tasks (see [Encryption](#encryption)). Make it once per account with
+`openssl rand -hex 32` and copy it to every machine like `secret`: a machine with another key
+cannot read the tasks. A key belongs to one account; never reuse it for another. The client
+never writes this file, so keep it private: `chmod 600 ~/.config/seshat/config.json`. **Lose
+the key on every machine and the tasks are gone; the server cannot help.**
 
 `utc_offset` is applied when **parsing and rendering** dates only — everything is stored in UTC.
 It defaults to `+00:00`, and a malformed value is a startup error rather than a silent fallback.
@@ -187,8 +194,8 @@ whatever is unambiguous. Filters match **subtrees**: `--filter tag:ops` keeps a 
 is tagged `ops`, rather than erasing it.
 
 `seshat check` prints one line per problem — a child id that names no task, an id twice in one
-list, a task in two lists, a task no root reaches, a task whose data cannot be read (with its
-raw text), a blank title — exits 1 if it printed any, and changes nothing. Deleting tasks is
+list, a task in two lists, a task no root reaches, a task whose data cannot be read (with the
+reason), a blank title — exits 1 if it printed any, and changes nothing. Deleting tasks is
 the only way to undo a broken structure.
 
 `seshat --version` reports a build-time `git describe`. Piping into something that closes early
@@ -208,13 +215,30 @@ hour — cached, refreshed in the background, never delaying a prompt.
 this up for you: the `seshat` binary prints the files and you put them in place, two or three
 commands per shell — see [`client/shell/README.md`](client/shell/README.md).
 
+## Encryption
+
+The client seals every task under your `key` before it leaves the machine. Whoever runs the
+server or copies its data file cannot read a task's title, description, status, priority, tags,
+dates or subtasks, cannot change a task unnoticed, and cannot move one task's data onto another.
+
+The server still learns how many tasks you have, when each is written and how often, which tasks
+are written together (deleting a task also rewrites its parent), and each task's size in steps of
+256 bytes. It can still delete or withhold a task, or hand back an older version of one task or
+of the whole account.
+
+If the account has tasks and none of them opens with the config's `key`, every command that
+reads them stops with an error and writes nothing.
+
+Your own machines hold the key and plaintext: the config file, the prompt block's cache under
+`~/.cache/seshat/`, and the shell history of `seshat add` and `update`.
+
 ## Layout
 
 | | |
 | --- | --- |
 | `server/` | Go HTTP server. Per-user isolated stores in one bbolt file; per-user tokens in the `Authorization` header; an admin API creates and deletes users. It stores each task as an id, a version and a payload it never reads; per-task versions give optimistic concurrency. |
 | `internal/wire/` | A task as the server stores and serves it, and the bodies of the task endpoints: shared by the server, the bot and `test/seed`. |
-| `internal/task/` | The client side of the task model as Go types: the payload codec and the rules the clients enforce, shared by the bot and `test/seed`. |
+| `internal/task/` | The client side of the task model as Go types: the payload codec and cipher, and the rules the clients enforce, shared by the bot and `test/seed`. |
 | `schema/` | The `Task` contract shared across languages — JSON Schema, prose, and golden fixtures. |
 | `client/zig/` | The canonical client (Zig 0.16). CLI plus TUI; see [`client/zig/CLAUDE.md`](client/zig/CLAUDE.md). |
 | `client/shell/` | Shell integration files (fish in fisher layout, bash, zsh); a required build input of `client/zig/`, embedded and printed by `seshat completions`/`init`. |

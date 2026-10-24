@@ -58,6 +58,10 @@ fn reportApiError(client: *Client, err: anyerror) anyerror {
         });
         return error.Reported;
     }
+    if (err == error.NoTaskOpens) {
+        std.debug.print("none of this account's tasks opens with the key in config.json (tasks: {d})\n", .{client.task_count});
+        return error.Reported;
+    }
     if (err != error.ApiFailed) return err;
     const e = client.lastError() orelse return err;
     std.debug.print("server error ({d}): {s}\n", .{ e.code, e.message });
@@ -91,6 +95,11 @@ fn run(init: std.process.Init) !void {
         if (err == error.BadOffset) {
             std.debug.print(
                 "Error loading config from {s}: utc_offset must be +HH:MM or -HH:MM (e.g. +03:00, -05:00), range +14:00 to -14:00\n",
+                .{config_path},
+            );
+        } else if (err == error.BadKey) {
+            std.debug.print(
+                "Error loading config from {s}: \"key\" must be your account's 64-hex-character key: copy it from a machine that reads your tasks\n",
                 .{config_path},
             );
         } else {
@@ -385,7 +394,8 @@ fn runTui(
     // `init.gpa`, NOT the process arena: a TUI session is long-lived and frees as
     // it goes (per-request arenas, editor buffers, the model's own arenas), and an
     // arena's no-op `free` would turn every refresh into permanent growth.
-    try app.run(init.io, init.gpa, init.environ_map, client, filters, strategy, filter_expr);
+    app.run(init.io, init.gpa, init.environ_map, client, filters, strategy, filter_expr) catch |err|
+        return reportApiError(client, err);
 }
 
 // auto -> on only if stdout is a TTY and NO_COLOR is unset; --no-color forces off.
@@ -493,16 +503,24 @@ fn runCheck(allocator: std.mem.Allocator, client: *Client, out: *std.Io.Writer, 
 }
 
 // `<kind> #handle title`, and `-> #handle title` after it for a [parent, child] pair. An id
-// that names no task has no title; an unreadable task shows its raw payload instead.
+// that names no task has no title; an unreadable task shows why instead.
 fn printProblem(out: *std.Io.Writer, idx: *const view.Index, handle_len: usize, p: rules.Problem) !void {
     try out.writeAll(@tagName(p.kind));
     for (p.ids, 0..) |id, i| {
         var buf: [64]u8 = undefined;
         try out.print("{s} {s}", .{ if (i > 0) " ->" else "", display.handleText(&buf, id, handle_len) });
         const t = idx.by_id.get(id) orelse continue;
-        try out.print(" {s}", .{t.unreadable orelse display.title(t)});
+        try out.print(" {s}", .{if (t.unreadable) |why| reasonText(why) else display.title(t)});
     }
     try out.writeAll("\n");
+}
+
+fn reasonText(why: task.Unreadable) []const u8 {
+    return switch (why) {
+        .not_ciphertext => "not seshat ciphertext",
+        .does_not_decrypt => "does not decrypt with this key",
+        .not_a_task => "decrypts, but is not a task",
+    };
 }
 
 fn refuseUnreadable(t: task.Task) !void {
@@ -567,6 +585,9 @@ fn runAdd(
         try renderOne(allocator, init, out, client, &.{preview}, preview, .detailed, now);
         return;
     }
+
+    // Only for the stop: under a wrong key, this task would be the first that opens.
+    _ = client.fetchTasks(allocator) catch |err| return reportApiError(client, err);
 
     var bytes: [16]u8 = undefined;
     init.io.random(&bytes);
@@ -683,6 +704,7 @@ test {
     _ = @import("core/edit.zig");
     _ = @import("core/filterspec.zig");
     _ = @import("core/rules.zig");
+    _ = @import("core/seal.zig");
     _ = @import("core/task.zig");
     _ = @import("api/client.zig");
     _ = @import("tui/ledger.zig");
@@ -719,6 +741,7 @@ const src_files = [_]struct { name: []const u8, text: []const u8 }{
     .{ .name = "core/edit.zig", .text = @embedFile("core/edit.zig") },
     .{ .name = "core/filterspec.zig", .text = @embedFile("core/filterspec.zig") },
     .{ .name = "core/rules.zig", .text = @embedFile("core/rules.zig") },
+    .{ .name = "core/seal.zig", .text = @embedFile("core/seal.zig") },
     .{ .name = "core/task.zig", .text = @embedFile("core/task.zig") },
     .{ .name = "core/view.zig", .text = @embedFile("core/view.zig") },
     .{ .name = "tui/app.zig", .text = @embedFile("tui/app.zig") },

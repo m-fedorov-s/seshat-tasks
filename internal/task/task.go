@@ -1,6 +1,6 @@
 // Package task is the client side of the task model (schema/SCHEMA.md): the in-memory
-// task, the payload codec, validation, ids, the timestamp rules, PlanDelete and the
-// unreachable set.
+// task, the payload codec and its cipher, validation, ids, the timestamp rules, PlanDelete
+// and the unreachable set.
 package task
 
 import (

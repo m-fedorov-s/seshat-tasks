@@ -359,7 +359,7 @@ test "select keeps unreachable tasks at the top level only when asked" {
 
 test "rank and rankByScore put unreadable tasks after every other, done ones included" {
     var tasks = [_]Task{
-        .{ .id = "u", .content = .{ .title = "" }, .meta = .{}, .unreadable = "not json" },
+        .{ .id = "u", .content = .{ .title = "" }, .meta = .{}, .unreadable = .not_a_task },
         .{ .id = "d", .content = .{ .title = "d", .status = .done }, .meta = .{ .created_at = 5 } },
         .{ .id = "o", .content = .{ .title = "o" }, .meta = .{ .created_at = 9 } },
     };

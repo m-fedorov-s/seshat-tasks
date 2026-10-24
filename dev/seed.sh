@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Seed a realistic task dataset into the running dev server, through test/seed.
 # Creates (or rotates) the dev user first: the previous dev user recorded in dev/.user-id is
-# deleted, a fresh one is created, and its token is written into dev/client.json.
+# deleted, a fresh one is created, and its token and the dev key are written into
+# dev/client.json.
 # Requires: a running dev server (dev/run-server.sh), Go and `jq`.
 # Usage: dev/seed.sh        (override SESHAT_DEV_URL / SESHAT_DEV_ADMIN_TOKEN via env if needed)
 # SESHAT_DEV_*, not SESHAT_*: those names are the server's own inputs, and an export meant
@@ -9,6 +10,8 @@
 set -euo pipefail
 URL=${SESHAT_DEV_URL:-http://localhost:8799}
 ADMIN=${SESHAT_DEV_ADMIN_TOKEN:-devadmin-devadmin-devadmin-devadmin}
+# The dev account key, public on purpose like the admin token in dev/server.yaml.
+KEY=aab138575765b6a5f8ec0a3e5bb3ddc5e23b78d0afdcead22b48b607c84e912e
 root=$(cd "$(dirname "$0")/.." && pwd)
 
 command -v jq >/dev/null || { echo "this script needs 'jq'"; exit 1; }
@@ -18,7 +21,7 @@ if [ -f "$root/dev/.user-id" ]; then
 fi
 created=$(curl -fsS -X POST -H "Authorization: $ADMIN" "$URL/api/admin/users/add")
 TOKEN=$(jq -r .token <<<"$created"); jq -r .id <<<"$created" > "$root/dev/.user-id"
-printf '{\n  "url": "%s",\n  "secret": "%s"\n}\n' "$URL" "$TOKEN" > "$root/dev/client.json"
+printf '{\n  "url": "%s",\n  "secret": "%s",\n  "key": "%s"\n}\n' "$URL" "$TOKEN" "$KEY" > "$root/dev/client.json"
 echo "dev user $(cat "$root/dev/.user-id") created; token written to dev/client.json"
 
 now=$(date +%s); day=86400
@@ -43,5 +46,5 @@ cat > "$data" <<DATA
 DATA
 
 echo "Seeding $URL ..."
-(cd "$root" && go run ./test/seed -url "$URL" -token "$TOKEN" "$data")
+(cd "$root" && go run ./test/seed -url "$URL" -token "$TOKEN" -key "$KEY" "$data")
 echo "Done. Try: dev/seshat.sh show   |   dev/seshat.sh show --detailed"

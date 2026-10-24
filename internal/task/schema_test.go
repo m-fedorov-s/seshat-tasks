@@ -1,10 +1,12 @@
 package task
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/santhosh-tekuri/jsonschema/v5"
@@ -94,9 +96,51 @@ func TestSchemaPayloadFixturesValidate(t *testing.T) {
 }
 
 func TestSchemaWireTask(t *testing.T) {
-	v := map[string]any{"id": NewID(), "version": 1, "payload": string(readFixture(t, "payload", "minimal.json"))}
+	id := NewID()
+	v := map[string]any{"id": id, "version": 1, "payload": Seal(Key{}, id, string(readFixture(t, "payload", "minimal.json")))}
 	if err := compileSchema(t, "").Validate(v); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The Zig half (client/zig/src/schema_test.zig) reads the same file.
+func TestSchemaSealed(t *testing.T) {
+	var f struct {
+		Key    string
+		Sealed []struct {
+			ID, Nonce, Plaintext, Title, Payload string
+			PaddedLength                         int `json:"padded_length"`
+		}
+		Refused []struct{ ID, Payload, Outcome string }
+	}
+	if err := json.Unmarshal(readFixture(t, "sealed.json"), &f); err != nil {
+		t.Fatal(err)
+	}
+	k, err := ParseKey(f.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range f.Sealed {
+		var nonce [24]byte
+		if _, err := hex.Decode(nonce[:], []byte(c.Nonce)); err != nil {
+			t.Fatal(err)
+		}
+		if got := seal(k, nonce, c.ID, c.Plaintext); got != c.Payload {
+			t.Errorf("%s: seal = %s", c.ID, got)
+		}
+		opened, err := Open(k, c.ID, c.Payload)
+		if err != nil || opened != c.Plaintext+strings.Repeat(" ", c.PaddedLength-len(c.Plaintext)) {
+			t.Errorf("%s: Open = %q, %v", c.ID, opened, err)
+		}
+		if got := FromWire(wire.Task{ID: c.ID, Version: 1, Payload: opened}); got.Unreadable || got.Content.Title != c.Title {
+			t.Errorf("%s: the opened payload decoded as %+v", c.ID, got)
+		}
+	}
+	outcomes := map[string]error{"not_ciphertext": ErrNotCiphertext, "does_not_decrypt": ErrDoesNotDecrypt}
+	for i, c := range f.Refused {
+		if _, err := Open(k, c.ID, c.Payload); err == nil || err != outcomes[c.Outcome] {
+			t.Errorf("refused case %d: Open = %v, want %s", i, err, c.Outcome)
+		}
 	}
 }
 
