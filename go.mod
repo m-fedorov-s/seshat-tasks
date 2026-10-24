@@ -1,6 +1,6 @@
 module seshat
 
-go 1.25.0
+go 1.26.0
 
 require (
 	github.com/oklog/ulid/v2 v2.1.0
@@ -13,6 +13,7 @@ require golang.org/x/time v0.15.0
 require (
 	github.com/go-telegram/bot v1.22.0
 	go.etcd.io/bbolt v1.5.0
+	golang.org/x/crypto v0.58.0
 )
 
-require golang.org/x/sys v0.45.0 // indirect
+require golang.org/x/sys v0.49.0 // indirect

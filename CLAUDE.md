@@ -34,8 +34,8 @@ directory under `/tmp`.
   bodies of the task endpoints, shared by the server, the bot and `test/seed`. `State` and
   `CurrentDataFormatVersion` stay in `server/`: on-disk concerns, not part of the wire contract.
 - `internal/task/` — the client side of the task model, shared by the bot and `test/seed`: the
-  payload codec and the rules of `schema/SCHEMA.md`. The server must not import it; a server test
-  checks.
+  payload codec, its cipher (`seal.go`) and the rules of `schema/SCHEMA.md`. The server must not
+  import it; a server test checks.
 - `server/` — the Go HTTP server (`package main`): per-user task stores in memory, persisted in
   one bbolt file; it never reads a payload. Endpoints: `/api/tasks/{get,write}` and
   `/api/admin/users/{add,list,delete}`. Config keys, `SESHAT_*` variables, defaults: `README.md`.

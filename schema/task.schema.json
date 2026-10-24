@@ -27,7 +27,7 @@
       "properties": {
         "id": { "type": "string", "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
         "version": { "type": "integer", "minimum": 1 },
-        "payload": { "type": "string", "minLength": 1 }
+        "payload": { "type": "string", "minLength": 1, "pattern": "^e1:[A-Za-z0-9+/]*={0,2}$" }
       }
     }
   },
