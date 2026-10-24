@@ -19,6 +19,16 @@ pub fn parseUtcOffset(s: []const u8) OffsetError!i32 {
     return sign * total;
 }
 
+pub const KeyError = error{BadKey};
+
+// The account key (schema/SCHEMA.md → Encryption): exactly 64 hex characters, in either case.
+pub fn parseKey(s: []const u8) KeyError![32]u8 {
+    var key: [32]u8 = undefined;
+    if (s.len != 2 * key.len) return error.BadKey;
+    _ = std.fmt.hexToBytes(&key, s) catch return error.BadKey;
+    return key;
+}
+
 pub const Config = struct {
     url: []const u8,
     secret: []const u8,
@@ -84,6 +94,14 @@ test "parseUtcOffset accepts well-formed offsets" {
     try std.testing.expectEqual(@as(i32, -300), try parseUtcOffset("-05:00"));
     try std.testing.expectEqual(@as(i32, 330), try parseUtcOffset("+05:30"));
     try std.testing.expectEqual(@as(i32, -840), try parseUtcOffset("-14:00"));
+}
+
+// The vectors (schema_test.zig) read their mixed-case key through parseKey.
+test "parseKey refuses anything but 64 hex characters" {
+    const lower = "0a" ** 32;
+    for ([_][]const u8{ "", lower[0..63], lower ++ "0", lower[0..63] ++ "z" }) |s| {
+        try std.testing.expectError(error.BadKey, parseKey(s));
+    }
 }
 
 test "parseUtcOffset rejects malformed offsets" {

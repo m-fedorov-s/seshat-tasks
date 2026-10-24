@@ -2,12 +2,14 @@ const std = @import("std");
 const taskmod = @import("core/task.zig");
 const rules = @import("core/rules.zig");
 const edit = @import("core/edit.zig");
+const seal = @import("core/seal.zig");
+const config = @import("core/config.zig");
 
 const fixtures_dir = "../../schema/fixtures";
 
-fn readFixture(a: std.mem.Allocator, kind: []const u8, name: []const u8) ![]u8 {
-    const path = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ fixtures_dir, kind, name });
-    return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(64 * 1024));
+fn readFixture(a: std.mem.Allocator, comptime path: []const u8, args: anytype) ![]u8 {
+    const full = try std.fmt.allocPrint(a, fixtures_dir ++ "/" ++ path, args);
+    return std.Io.Dir.cwd().readFileAlloc(std.testing.io, full, a, .limited(64 * 1024));
 }
 
 // The Go half (internal/task/schema_test.go) holds the same table.
@@ -47,7 +49,7 @@ test "payload fixtures decode by the reading rules" {
     const a = arena.allocator();
     for (payload_cases) |c| {
         errdefer std.debug.print("fixture {s}\n", .{c.name});
-        const t = try taskmod.fromWire(a, "X", 1, try readFixture(a, "payload", c.name));
+        const t = try taskmod.fromWire(a, "X", 1, try readFixture(a, "payload/{s}", .{c.name}));
         try std.testing.expectEqual(c.unreadable, t.unreadable != null);
         try std.testing.expectEqualStrings(c.title, t.content.title);
         try std.testing.expectEqual(c.status, t.content.status);
@@ -82,7 +84,7 @@ test "forest fixtures report exactly their violations" {
     };
     for (names) |name| {
         errdefer std.debug.print("fixture {s}\n", .{name});
-        const f = try std.json.parseFromSliceLeaky(Forest, a, try readFixture(a, "forest", name), .{});
+        const f = try std.json.parseFromSliceLeaky(Forest, a, try readFixture(a, "forest/{s}", .{name}), .{});
         var tasks: std.ArrayList(taskmod.Task) = .empty;
         var it = f.children.map.iterator();
         while (it.next()) |e| try tasks.append(a, .{ .id = e.key_ptr.*, .content = .{ .title = e.key_ptr.*, .child_ids = e.value_ptr.* }, .meta = .{ .version = 1 } });
@@ -93,5 +95,38 @@ test "forest fixtures report exactly their violations" {
                 if (sameProblem(p, v.kind, v.ids)) break;
             } else return error.ViolationNotReported;
         }
+    }
+}
+
+const Sealed = struct {
+    key: []const u8,
+    sealed: []const struct { id: []const u8, nonce: []const u8, plaintext: []const u8, padded_length: usize, title: []const u8, payload: []const u8 },
+    refused: []const struct { id: []const u8, payload: []const u8, outcome: []const u8 },
+};
+
+// The Go half (TestSchemaSealed in internal/task/schema_test.go) reads the same file.
+test "sealed vectors seal, open and refuse as in Go" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try std.json.parseFromSliceLeaky(Sealed, a, try readFixture(a, "sealed.json", .{}), .{});
+    const key = try config.parseKey(f.key);
+    for (f.sealed) |c| {
+        errdefer std.debug.print("sealed {s}\n", .{c.id});
+        var nonce: [seal.nonce_length]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&nonce, c.nonce);
+        try std.testing.expectEqualStrings(c.payload, try seal.seal(a, key, nonce, c.id, c.plaintext));
+        const opened = try seal.open(a, key, c.id, c.payload);
+        try std.testing.expectEqual(c.padded_length, opened.len);
+        try std.testing.expectEqualStrings(c.plaintext, opened[0..c.plaintext.len]);
+        for (opened[c.plaintext.len..]) |ch| try std.testing.expectEqual(@as(u8, ' '), ch);
+        const t = try taskmod.fromWire(a, c.id, 1, opened);
+        try std.testing.expect(t.unreadable == null);
+        try std.testing.expectEqualStrings(c.title, t.content.title);
+    }
+    for (f.refused, 0..) |c, i| {
+        errdefer std.debug.print("refused case {d}\n", .{i});
+        const want: seal.OpenError = if (std.mem.eql(u8, c.outcome, "not_ciphertext")) error.NotCiphertext else error.DoesNotDecrypt;
+        try std.testing.expectError(want, seal.open(a, key, c.id, c.payload));
     }
 }

@@ -211,6 +211,10 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   (16 random bytes the caller supplies → the 26-character ULID text), `created`/`edited` (the
   timestamp rules), `Write` + `planDelete`, `unreachableSet`, and `problems` (what `seshat
   check` reports).
+- `src/core/seal.zig` — the sealed payload of `schema/SCHEMA.md` → Encryption, pure (the caller
+  supplies the nonce): `seal` pads the plaintext with spaces to a multiple of 256 bytes and
+  seals it; `open` returns the padded plaintext, or `NotCiphertext`/`DoesNotDecrypt`. std's
+  base64 decoder already refuses every non-canonical form, which Go's has to re-encode to catch.
 - `src/api/client.zig` — `Client`: `fetchTasks` (plain GET) and `writeTasks` (one atomic write of a
   `rules.Write`, its payloads encoded by `task.encodePayload`) over HTTP. Each payload is decoded on
   its own (`task.fromWire`); the envelope is strict, so a task without an id, a version or a payload
@@ -362,8 +366,8 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   `render.drawPrompt` puts it right-aligned on the prompt's line. Both of those handlers keep
   the prompt open *on purpose* so the typo can be fixed in place; a message that never renders
   makes Enter look like a dead key.
-- `src/schema_test.zig` — decodes `schema/fixtures/payload/` and checks `rules.problems`
-  against `schema/fixtures/forest/` (run by
+- `src/schema_test.zig` — decodes `schema/fixtures/payload/`, checks `rules.problems` against
+  `schema/fixtures/forest/`, and seals, opens and refuses `schema/fixtures/sealed.json` (run by
   `make schema-test` alongside the Go side).
 
 ## Zig 0.16 API notes (learned the hard way)

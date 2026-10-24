@@ -683,6 +683,7 @@ test {
     _ = @import("core/edit.zig");
     _ = @import("core/filterspec.zig");
     _ = @import("core/rules.zig");
+    _ = @import("core/seal.zig");
     _ = @import("core/task.zig");
     _ = @import("api/client.zig");
     _ = @import("tui/ledger.zig");
@@ -719,6 +720,7 @@ const src_files = [_]struct { name: []const u8, text: []const u8 }{
     .{ .name = "core/edit.zig", .text = @embedFile("core/edit.zig") },
     .{ .name = "core/filterspec.zig", .text = @embedFile("core/filterspec.zig") },
     .{ .name = "core/rules.zig", .text = @embedFile("core/rules.zig") },
+    .{ .name = "core/seal.zig", .text = @embedFile("core/seal.zig") },
     .{ .name = "core/task.zig", .text = @embedFile("core/task.zig") },
     .{ .name = "core/view.zig", .text = @embedFile("core/view.zig") },
     .{ .name = "tui/app.zig", .text = @embedFile("tui/app.zig") },
