@@ -4,6 +4,7 @@ const types = @import("types.zig");
 const taskmod = @import("../core/task.zig");
 const Task = taskmod.Task;
 const rules = @import("../core/rules.zig");
+const seal = @import("../core/seal.zig");
 
 // ApiError is a non-2xx response recorded on the Client instead of printed. A long-lived
 // caller (the TUI) runs inside an alt-screen where a stray stderr write corrupts the
@@ -230,15 +231,15 @@ pub const Client = struct {
         const res = try self.request(alloc, .GET, "/api/tasks/get", null);
         defer alloc.free(res.body);
         if (res.status != .ok) return self.fail(res.status, res.body);
-        return parseTasks(alloc, res.body);
+        return parseTasks(alloc, self.config.key_bytes, res.body);
     }
 
     // writeTasks sends one atomic write. A 409 comes back as `.conflict` carrying the
     // server's fresh tasks and a 404 as `.not_found`, NOT as errors.
     pub fn writeTasks(self: *Client, alloc: std.mem.Allocator, w: rules.Write) !WriteResult {
-        const res = try self.postJson(alloc, "/api/tasks/write", try writeRequest(alloc, w), write_statuses);
+        const res = try self.postJson(alloc, "/api/tasks/write", try writeRequest(alloc, self.io, self.config.key_bytes, w), write_statuses);
         defer alloc.free(res.body);
-        return writeResultFrom(alloc, res.status, res.body);
+        return writeResultFrom(alloc, self.config.key_bytes, res.status, res.body);
     }
 
     // The statuses writeTasks accepts. 409 and 404 are in here on purpose — they are
@@ -285,32 +286,32 @@ pub const Client = struct {
 // ---------------------------------------------------------------------------------------
 
 // parseTasks: a `{state_version, tasks}` body (get, and a write's 200) -> the tasks.
-fn parseTasks(alloc: std.mem.Allocator, body: []const u8) ![]Task {
+fn parseTasks(alloc: std.mem.Allocator, key: [32]u8, body: []const u8) ![]Task {
     const parsed = try std.json.parseFromSliceLeaky(types.TasksResponse, alloc, body, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     });
-    return decodeAll(alloc, parsed.tasks);
+    return decodeAll(alloc, key, parsed.tasks);
 }
 
-// decodeAll decodes each payload on its own, so one bad payload is one unreadable task.
-// The envelope is strict: a task without an id, a version or a payload fails them all.
-fn decodeAll(alloc: std.mem.Allocator, wire: []const types.WireTask) ![]Task {
+// decodeAll opens and decodes each payload on its own, so one bad payload is one unreadable
+// task. The envelope is strict: a task without an id, a version or a payload fails them all.
+fn decodeAll(alloc: std.mem.Allocator, key: [32]u8, wire: []const types.WireTask) ![]Task {
     const out = try alloc.alloc(Task, wire.len);
     for (wire, out) |w, *t| {
         if (w.id.len == 0 or w.version == 0 or w.payload.len == 0) return error.BadEnvelope;
-        t.* = try taskmod.fromWire(alloc, w.id, w.version, w.payload);
+        t.* = try taskmod.fromWire(alloc, key, w.id, w.version, w.payload);
     }
     return out;
 }
 
 // writeResultFrom turns a (status, body) pair into a WriteResult. Split out of writeTasks
 // purely so the 409 and 404 branches are reachable from a unit test.
-fn writeResultFrom(alloc: std.mem.Allocator, status: std.http.Status, body: []const u8) !WriteResult {
+fn writeResultFrom(alloc: std.mem.Allocator, key: [32]u8, status: std.http.Status, body: []const u8) !WriteResult {
     return switch (status) {
-        .conflict => .{ .conflict = try parseConflict(alloc, body) },
+        .conflict => .{ .conflict = try parseConflict(alloc, key, body) },
         .not_found => .not_found,
-        else => .{ .ok = try parseTasks(alloc, body) },
+        else => .{ .ok = try parseTasks(alloc, key, body) },
     };
 }
 
@@ -318,7 +319,7 @@ fn writeResultFrom(alloc: std.mem.Allocator, status: std.http.Status, body: []co
 // parseable ConflictResponse yields an empty slice — a conflict the caller cannot reconcile
 // from is still a conflict, and there is no better answer than "no fresh tasks". OOM
 // propagates (it is not a statement about the body).
-pub fn parseConflict(alloc: std.mem.Allocator, body: []const u8) ![]Task {
+pub fn parseConflict(alloc: std.mem.Allocator, key: [32]u8, body: []const u8) ![]Task {
     const parsed = std.json.parseFromSliceLeaky(types.ConflictResponse, alloc, body, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
@@ -326,22 +327,30 @@ pub fn parseConflict(alloc: std.mem.Allocator, body: []const u8) ![]Task {
         error.OutOfMemory => return err,
         else => return &.{},
     };
-    return decodeAll(alloc, parsed.conflicts) catch |err| switch (err) {
+    return decodeAll(alloc, key, parsed.conflicts) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return &.{},
     };
 }
 
-// writeRequest is the wire form of `w`: each created and updated task's payload encoded,
-// and each update's and delete's `meta.version` as its expected version.
-fn writeRequest(alloc: std.mem.Allocator, w: rules.Write) !types.WriteRequest {
+// writeRequest is the wire form of `w`: each created and updated task's payload encoded and
+// sealed, and each update's and delete's `meta.version` as its expected version.
+fn writeRequest(alloc: std.mem.Allocator, io: std.Io, key: [32]u8, w: rules.Write) !types.WriteRequest {
     const create = try alloc.alloc(types.CreateOp, w.create.len);
-    for (w.create, create) |t, *op| op.* = .{ .id = t.id, .payload = try taskmod.encodePayload(alloc, t) };
+    for (w.create, create) |t, *op| op.* = .{ .id = t.id, .payload = try sealedPayload(alloc, io, key, t) };
     const update = try alloc.alloc(types.UpdateOp, w.update.len);
-    for (w.update, update) |t, *op| op.* = .{ .id = t.id, .expected_version = t.meta.version, .payload = try taskmod.encodePayload(alloc, t) };
+    for (w.update, update) |t, *op| op.* = .{ .id = t.id, .expected_version = t.meta.version, .payload = try sealedPayload(alloc, io, key, t) };
     const delete = try alloc.alloc(types.DeleteOp, w.delete.len);
     for (w.delete, delete) |t, *op| op.* = .{ .id = t.id, .expected_version = t.meta.version };
     return .{ .create = create, .update = update, .delete = delete };
+}
+
+// `t`'s payload sealed under its id, with a nonce of its own from the OS: `io.random` would
+// fall back to a pid-and-clock seed.
+fn sealedPayload(alloc: std.mem.Allocator, io: std.Io, key: [32]u8, t: Task) ![]u8 {
+    var nonce: [seal.nonce_length]u8 = undefined;
+    try io.randomSecure(&nonce);
+    return seal.seal(alloc, key, nonce, t.id, try taskmod.encodePayload(alloc, t));
 }
 
 // parseServerError extracts the message from the server's `{"error": "..."}` body.
@@ -403,35 +412,39 @@ test "parseServerError returns null on malformed input" {
     try std.testing.expect(parseServerError(arena.allocator(), "") == null);
 }
 
+// The payloads below are sealed under this key at test time.
+const test_key: [32]u8 = @splat(7);
+
+// One task as the server serves it, its payload sealed under test_key.
+fn wireTask(a: std.mem.Allocator, id: []const u8, version: u64, payload: []const u8) ![]u8 {
+    const sealed = try seal.seal(a, test_key, @splat(1), id, payload);
+    return std.json.Stringify.valueAlloc(a, types.WireTask{ .id = id, .version = version, .payload = sealed }, .{});
+}
+
 test "parseConflict extracts the fresh tasks from a 409 body" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const body =
-        \\{"conflicts":[{"id":"abc","version":9,"payload":"{\"title\":\"t\"}"}]}
-    ;
-    const tasks = try parseConflict(arena.allocator(), body);
+    const body = try std.fmt.allocPrint(arena.allocator(), "{{\"conflicts\":[{s}]}}", .{try wireTask(arena.allocator(), "abc", 9, "{\"title\":\"t\"}")});
+    const tasks = try parseConflict(arena.allocator(), test_key, body);
     try std.testing.expectEqual(@as(usize, 1), tasks.len);
     try std.testing.expectEqualStrings("abc", tasks[0].id);
     try std.testing.expectEqual(@as(u64, 9), tasks[0].meta.version);
 }
 
-// The fixture above is hand-written. This one is byte for byte what the server writes for a
-// 409 (wire.Conflicts through json.Encoder, the payload from task.EncodePayload), so
-// ConflictResponse is checked against the server's actual wire shape rather than our guess.
-test "parseConflict handles a real server 409 body" {
-    const a = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(a);
+// The envelope is a literal in wire.Conflicts' shape, not built with the client's own types.
+test "parseConflict reads a 409 body in the server's wire shape" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const body =
-        \\{"conflicts":[{"id":"01KYZE7W631M7R58PDM356968X","version":1,"payload":"{\"title\":\"Buy birthday gift for Sam\",\"description\":\"He likes hiking gear\",\"status\":\"todo\",\"priority\":\"medium\",\"child_ids\":[],\"tags\":[\"home\",\"shopping\"],\"due_at\":1786132437,\"scheduled_at\":1785700437,\"created_at\":1785614037,\"updated_at\":1785614037,\"completed_at\":null}"}]}
-    ;
-    const tasks = try parseConflict(arena.allocator(), body);
+    const id = "01KYZE7W631M7R58PDM356968X";
+    const sealed = try seal.seal(arena.allocator(), test_key, @splat(1), id, "{\"title\":\"Buy gift\",\"tags\":[\"home\"]}");
+    const body = try std.fmt.allocPrint(arena.allocator(), "{{\"conflicts\":[{{\"id\":\"{s}\",\"version\":4,\"payload\":\"{s}\"}}]}}\n", .{ id, sealed });
+    const tasks = try parseConflict(arena.allocator(), test_key, body);
     try std.testing.expectEqual(@as(usize, 1), tasks.len);
-    try std.testing.expectEqualStrings("01KYZE7W631M7R58PDM356968X", tasks[0].id);
-    try std.testing.expectEqualStrings("Buy birthday gift for Sam", tasks[0].content.title);
-    try std.testing.expectEqual(@as(usize, 2), tasks[0].content.tags.len);
-    try std.testing.expectEqual(@as(u64, 1), tasks[0].meta.version);
+    try std.testing.expectEqualStrings(id, tasks[0].id);
+    try std.testing.expectEqual(@as(u64, 4), tasks[0].meta.version);
+    try std.testing.expectEqualStrings("Buy gift", tasks[0].content.title);
+    try std.testing.expectEqual(@as(usize, 1), tasks[0].content.tags.len);
 }
 
 // The parsed tasks must not alias the body (.alloc_always): the TUI parses out of a
@@ -445,9 +458,9 @@ test "parseConflict tasks do NOT alias the response body" {
     const body = try std.fmt.allocPrint(
         body_arena.allocator(),
         "{{\"conflicts\":[{s}]}}",
-        .{alias_task_json},
+        .{try aliasTask(body_arena.allocator())},
     );
-    const tasks = try parseConflict(arena.allocator(), body);
+    const tasks = try parseConflict(arena.allocator(), test_key, body);
     body_arena.deinit(); // the body is GONE
 
     try expectOutlivedBody(tasks[0]);
@@ -463,9 +476,11 @@ test "parseConflict tasks do NOT alias the response body" {
 //
 // If you add a parse that returns tasks, add a test here too.
 
-const alias_task_json =
-    \\{"id":"01ID","version":9,"payload":"{\"title\":\"keep me\",\"description\":\"and me\",\"child_ids\":[\"kid\"],\"tags\":[\"tag1\"]}"}
-;
+fn aliasTask(a: std.mem.Allocator) ![]u8 {
+    return wireTask(a, "01ID", 9,
+        \\{"title":"keep me","description":"and me","child_ids":["kid"],"tags":["tag1"]}
+    );
+}
 
 // Every string on the task, not just the id — .alloc_if_needed aliases all of them.
 fn expectOutlivedBody(t: Task) !void {
@@ -485,9 +500,9 @@ test "fetched tasks do NOT alias the response body" {
     const body = try std.fmt.allocPrint(
         body_arena.allocator(),
         "{{\"state_version\":3,\"tasks\":[{s}]}}",
-        .{alias_task_json},
+        .{try aliasTask(body_arena.allocator())},
     );
-    const tasks = try parseTasks(arena.allocator(), body);
+    const tasks = try parseTasks(arena.allocator(), test_key, body);
     body_arena.deinit(); // the body is GONE
 
     try std.testing.expectEqual(@as(usize, 1), tasks.len);
@@ -503,28 +518,12 @@ test "writeResultFrom .ok tasks do NOT alias the response body" {
     const body = try std.fmt.allocPrint(
         body_arena.allocator(),
         "{{\"state_version\":3,\"tasks\":[{s}]}}",
-        .{alias_task_json},
+        .{try aliasTask(body_arena.allocator())},
     );
-    const res = try writeResultFrom(arena.allocator(), .ok, body);
+    const res = try writeResultFrom(arena.allocator(), test_key, .ok, body);
     body_arena.deinit(); // the body is GONE
 
     try expectOutlivedBody(res.ok[0]);
-}
-
-test "an unreadable task's raw payload does NOT alias the response body" {
-    const a = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-
-    var body_arena = std.heap.ArenaAllocator.init(a);
-    const body = try body_arena.allocator().dupe(u8,
-        \\{"state_version":1,"tasks":[{"id":"01ID","version":2,"payload":"not json"}]}
-    );
-    const tasks = try parseTasks(arena.allocator(), body);
-    body_arena.deinit(); // the body is GONE
-
-    try std.testing.expectEqualStrings("01ID", tasks[0].id);
-    try std.testing.expectEqualStrings("not json", tasks[0].unreadable.?);
 }
 
 test "parseTasks refuses a malformed envelope, the old task shape included" {
@@ -542,7 +541,7 @@ test "parseTasks refuses a malformed envelope, the old task shape included" {
         \\{"tasks":[{"id":"a","content":{"title":"t"},"meta":{"version":1}}]}
     };
     for (bodies) |body| {
-        if (parseTasks(arena.allocator(), body)) |_| return error.TestUnexpectedSuccess else |_| {}
+        if (parseTasks(arena.allocator(), test_key, body)) |_| return error.TestUnexpectedSuccess else |_| {}
     }
 }
 
@@ -550,7 +549,7 @@ test "parseConflict returns an empty slice for an unparseable body" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const tasks = try parseConflict(arena.allocator(), "not json");
+    const tasks = try parseConflict(arena.allocator(), test_key, "not json");
     try std.testing.expectEqual(@as(usize, 0), tasks.len);
 }
 
@@ -584,10 +583,8 @@ test "writeResultFrom maps a 409 to .conflict with the server's fresh tasks" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const body =
-        \\{"conflicts":[{"id":"abc","version":9,"payload":"{\"title\":\"theirs\"}"}]}
-    ;
-    const res = try writeResultFrom(arena.allocator(), .conflict, body);
+    const body = try std.fmt.allocPrint(arena.allocator(), "{{\"conflicts\":[{s}]}}", .{try wireTask(arena.allocator(), "abc", 9, "{\"title\":\"theirs\"}")});
+    const res = try writeResultFrom(arena.allocator(), test_key, .conflict, body);
     switch (res) {
         .ok, .not_found => return error.TestExpectedConflict,
         .conflict => |tasks| {
@@ -601,7 +598,7 @@ test "writeResultFrom maps a 409 to .conflict with the server's fresh tasks" {
 test "writeResultFrom maps a 404 to .not_found" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const res = try writeResultFrom(arena.allocator(), .not_found, "{\"error\":\"not found\"}");
+    const res = try writeResultFrom(arena.allocator(), test_key, .not_found, "{\"error\":\"not found\"}");
     try std.testing.expect(res == .not_found);
 }
 
@@ -609,10 +606,8 @@ test "writeResultFrom maps a 200 to .ok with the echoed tasks" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const body =
-        \\{"state_version":7,"tasks":[{"id":"abc","version":3,"payload":"{\"title\":\"mine\",\"status\":\"done\"}"}]}
-    ;
-    const res = try writeResultFrom(arena.allocator(), .ok, body);
+    const body = try std.fmt.allocPrint(arena.allocator(), "{{\"state_version\":7,\"tasks\":[{s}]}}", .{try wireTask(arena.allocator(), "abc", 3, "{\"title\":\"mine\",\"status\":\"done\"}")});
+    const res = try writeResultFrom(arena.allocator(), test_key, .ok, body);
     switch (res) {
         .conflict, .not_found => return error.TestUnexpectedConflict,
         .ok => |tasks| {
@@ -628,7 +623,7 @@ test "writeResultFrom still reports .conflict when the 409 body is unparseable" 
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const res = try writeResultFrom(arena.allocator(), .conflict, "<html>");
+    const res = try writeResultFrom(arena.allocator(), test_key, .conflict, "<html>");
     try std.testing.expectEqual(@as(usize, 0), res.conflict.len);
 }
 
@@ -642,21 +637,42 @@ test "writeTasks accepts 409 and 404 as outcomes rather than errors" {
     try std.testing.expectEqual(@as(usize, 2), seen);
 }
 
-test "writeRequest encodes each payload and each expected version" {
+// A create and a delete that rewrites two parents: three payloads, three nonces.
+test "writeRequest seals each payload under its own id and its own nonce" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    var kids = [_][]const u8{"X"};
     const c = Task{ .id = "C", .content = .{ .title = "new" }, .meta = .{ .created_at = 5, .updated_at = 5 } };
-    const u = Task{ .id = "U", .content = .{ .title = "edited" }, .meta = .{ .version = 3 } };
-    const d = Task{ .id = "D", .content = .{ .title = "gone" }, .meta = .{ .version = 5 } };
-    const req = try writeRequest(a, .{ .create = &.{c}, .update = &.{u}, .delete = &.{d} });
+    const p1 = Task{ .id = "P1", .content = .{ .title = "one", .child_ids = &kids }, .meta = .{ .version = 3 } };
+    const p2 = Task{ .id = "P2", .content = .{ .title = "two", .child_ids = &kids }, .meta = .{ .version = 4 } };
+    const x = Task{ .id = "X", .content = .{ .title = "gone" }, .meta = .{ .version = 5 } };
+    const plan = try rules.planDelete(a, &.{ p1, p2, x }, x, 9);
+    const req = try writeRequest(a, std.testing.io, test_key, .{ .create = &.{c}, .update = plan.update, .delete = plan.delete });
 
-    var out: std.Io.Writer.Allocating = .init(a);
-    var w = std.json.Stringify{ .writer = &out.writer, .options = .{} };
-    try w.write(req);
-    try std.testing.expectEqualStrings(
-        \\{"create":[{"id":"C","payload":"{\"title\":\"new\",\"description\":\"\",\"status\":\"todo\",\"priority\":\"none\",\"child_ids\":[],\"tags\":[],\"due_at\":null,\"scheduled_at\":null,\"created_at\":5,\"updated_at\":5,\"completed_at\":null}"}],"update":[{"id":"U","expected_version":3,"payload":"{\"title\":\"edited\",\"description\":\"\",\"status\":\"todo\",\"priority\":\"none\",\"child_ids\":[],\"tags\":[],\"due_at\":null,\"scheduled_at\":null,\"created_at\":0,\"updated_at\":0,\"completed_at\":null}"}],"delete":[{"id":"D","expected_version":5}]}
-    , out.written());
+    try std.testing.expectEqual(@as(usize, 2), req.update.len);
+    try std.testing.expectEqual(@as(u64, 3), req.update[0].expected_version);
+    try std.testing.expectEqual(@as(u64, 4), req.update[1].expected_version);
+    try std.testing.expectEqualStrings("X", req.delete[0].id);
+    try std.testing.expectEqual(@as(u64, 5), req.delete[0].expected_version);
+
+    const written = [_]struct { t: Task, payload: []const u8 }{
+        .{ .t = c, .payload = req.create[0].payload },
+        .{ .t = plan.update[0], .payload = req.update[0].payload },
+        .{ .t = plan.update[1], .payload = req.update[1].payload },
+    };
+    var nonces: [written.len][seal.nonce_length]u8 = undefined;
+    for (written, &nonces) |w, *nonce| {
+        const opened = try seal.open(a, test_key, w.t.id, w.payload);
+        const encoded = try taskmod.encodePayload(a, w.t);
+        try std.testing.expectEqual(@as(usize, 0), opened.len % 256);
+        try std.testing.expectEqualStrings(encoded, opened[0..encoded.len]);
+        for (opened[encoded.len..]) |ch| try std.testing.expectEqual(@as(u8, ' '), ch);
+        try std.base64.standard.Decoder.decode(nonce, w.payload["e1:".len..][0..32]); // 24 bytes
+    }
+    try std.testing.expect(!std.mem.eql(u8, &nonces[0], &nonces[1]));
+    try std.testing.expect(!std.mem.eql(u8, &nonces[0], &nonces[2]));
+    try std.testing.expect(!std.mem.eql(u8, &nonces[1], &nonces[2]));
 }
 
 // Both halves run under std.testing.allocator, so a leaked first message or a leaked

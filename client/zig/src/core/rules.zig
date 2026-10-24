@@ -199,7 +199,7 @@ test "problems reports an unreadable task and a blank title, but not both for on
     blank.content.title = " ";
     var broken = task("U", &.{});
     broken.content.title = "";
-    broken.unreadable = "not json";
+    broken.unreadable = .not_a_task;
     const found = try problems(arena.allocator(), &.{ blank, broken });
     try std.testing.expectEqual(@as(usize, 2), found.len);
     try std.testing.expectEqual(Kind.blank_title, found[0].kind);

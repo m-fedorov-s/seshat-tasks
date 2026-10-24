@@ -63,11 +63,12 @@ directory under `/tmp`.
 ## Task model
 
 A task on the wire is `{ id, version, payload }`: a random id the client chooses, a version the
-server sets, and a payload the server never reads. The payload is plaintext JSON for now: the
-user's fields (title, description, status, priority, tags, due and scheduled dates, and
-`child_ids`, ordered subtask ids) and the three timestamps. The clients do what the server no
-longer does: validation, timestamps and the tree edits, and nothing refuses a broken forest.
-Fields, reading and writing rules: `schema/SCHEMA.md`.
+server sets, and a payload the server never reads. The payload holds the user's fields (title,
+description, status, priority, tags, due and scheduled dates, and `child_ids`, ordered subtask
+ids) and the three timestamps, as JSON that the client pads and seals under a per-user key held
+in the client config, which the server never sees (`SCHEMA.md` → Encryption). The clients do
+what the server no longer does: validation, timestamps and the tree edits, and nothing refuses a
+broken forest. Fields, reading and writing rules: `schema/SCHEMA.md`.
 
 ## Conventions
 

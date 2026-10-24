@@ -93,6 +93,11 @@ fn run(init: std.process.Init) !void {
                 "Error loading config from {s}: utc_offset must be +HH:MM or -HH:MM (e.g. +03:00, -05:00), range +14:00 to -14:00\n",
                 .{config_path},
             );
+        } else if (err == error.BadKey) {
+            std.debug.print(
+                "Error loading config from {s}: \"key\" must be your account's 64-hex-character key: copy it from a machine that reads your tasks\n",
+                .{config_path},
+            );
         } else {
             std.debug.print("Error loading config from {s}: {any}\n", .{ config_path, err });
         }
@@ -493,16 +498,24 @@ fn runCheck(allocator: std.mem.Allocator, client: *Client, out: *std.Io.Writer, 
 }
 
 // `<kind> #handle title`, and `-> #handle title` after it for a [parent, child] pair. An id
-// that names no task has no title; an unreadable task shows its raw payload instead.
+// that names no task has no title; an unreadable task shows why instead.
 fn printProblem(out: *std.Io.Writer, idx: *const view.Index, handle_len: usize, p: rules.Problem) !void {
     try out.writeAll(@tagName(p.kind));
     for (p.ids, 0..) |id, i| {
         var buf: [64]u8 = undefined;
         try out.print("{s} {s}", .{ if (i > 0) " ->" else "", display.handleText(&buf, id, handle_len) });
         const t = idx.by_id.get(id) orelse continue;
-        try out.print(" {s}", .{t.unreadable orelse display.title(t)});
+        try out.print(" {s}", .{if (t.unreadable) |why| reasonText(why) else display.title(t)});
     }
     try out.writeAll("\n");
+}
+
+fn reasonText(why: task.Unreadable) []const u8 {
+    return switch (why) {
+        .not_ciphertext => "not seshat ciphertext",
+        .does_not_decrypt => "does not decrypt with this key",
+        .not_a_task => "decrypts, but is not a task",
+    };
 }
 
 fn refuseUnreadable(t: task.Task) !void {

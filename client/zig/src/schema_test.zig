@@ -49,7 +49,7 @@ test "payload fixtures decode by the reading rules" {
     const a = arena.allocator();
     for (payload_cases) |c| {
         errdefer std.debug.print("fixture {s}\n", .{c.name});
-        const t = try taskmod.fromWire(a, "X", 1, try readFixture(a, "payload/{s}", .{c.name}));
+        const t = try taskmod.decodePayload(a, "X", 1, try readFixture(a, "payload/{s}", .{c.name}));
         try std.testing.expectEqual(c.unreadable, t.unreadable != null);
         try std.testing.expectEqualStrings(c.title, t.content.title);
         try std.testing.expectEqual(c.status, t.content.status);
@@ -120,7 +120,7 @@ test "sealed vectors seal, open and refuse as in Go" {
         try std.testing.expectEqual(c.padded_length, opened.len);
         try std.testing.expectEqualStrings(c.plaintext, opened[0..c.plaintext.len]);
         for (opened[c.plaintext.len..]) |ch| try std.testing.expectEqual(@as(u8, ' '), ch);
-        const t = try taskmod.fromWire(a, c.id, 1, opened);
+        const t = try taskmod.decodePayload(a, c.id, 1, opened);
         try std.testing.expect(t.unreadable == null);
         try std.testing.expectEqualStrings(c.title, t.content.title);
     }

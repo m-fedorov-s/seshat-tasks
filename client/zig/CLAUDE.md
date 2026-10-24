@@ -60,7 +60,8 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
 
 - `src/main.zig` — entry point + subcommand dispatch (`--version`, `completions <fish|bash|zsh>`,
   `init fish`, `show`, `tui`, `add`, `update <id>`, `delete <id>`, `done <id>`, `check`, `help`).
-  `check` prints `rules.problems`, one line each, and exits 1 if there is any.
+  `check` prints `rules.problems`, one line each (an unreadable task with its reason, never
+  payload bytes), and exits 1 if there is any.
   `--version`, `completions` and `init` are all handled **before the config load** (they have to
   work on a machine with no config file and possibly no `$HOME`);
   `completions`/`init` print blobs embedded from `client/shell/` — see `src/shell.zig`. Uses the
@@ -196,16 +197,20 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   deliberately deferred until the TUI exists to reveal which strings actually need to be shared.
   Immediate children only (depth 1); `[missing: #tail]` for dangling ids.
 - `src/core/config.zig` — `Config` struct, loaded from JSON (`SESHAT_CONFIG` env or
-  `~/.config/seshat/config.json`). Fields: `url`, `secret` (required); `timeout_ms` (wall-clock
-  deadline per HTTP request, default 10000, **`0` = no deadline**); `cache_ttl_seconds`, `cache_dir`
-  (currently unused — caching is deferred), `width`, `utc_offset` (format `±HH:MM`, range ±14:00,
-  defaults to `"+00:00"`; malformed value is a hard startup error, not a silent fallback),
-  `offset_minutes` (derived from `utc_offset`). `max_lines` was deleted (dead since the fish client
+  `~/.config/seshat/config.json`). Fields: `url`, `secret`, `key` (required); `timeout_ms`
+  (wall-clock deadline per HTTP request, default 10000, **`0` = no deadline**);
+  `cache_ttl_seconds`, `cache_dir` (currently unused — caching is deferred), `width`,
+  `utc_offset` (format `±HH:MM`, range ±14:00, defaults to `"+00:00"`; malformed value is a hard
+  startup error, not a silent fallback), `offset_minutes` (derived from `utc_offset`),
+  `key_bytes` (derived from `key` by `parseKey`; an absent or malformed key fails the load with
+  `BadKey`). `max_lines` was deleted (dead since the fish client
   was retired); `.ignore_unknown_fields = true` means an old config that still carries it loads fine.
 - `src/core/task.zig` — the in-memory `Task = { id, content, meta, unreadable }`: `meta.version`
-  comes from the envelope, the rest from the payload. `fromWire` decodes one payload by
-  `schema/SCHEMA.md`'s reading rules (an all-optional struct parsed with `.use_last`; a
-  decode error gives an unreadable task carrying its raw text), `encodePayload` writes one.
+  comes from the envelope, the rest from the payload. `fromWire` opens one payload
+  (`core/seal.zig`), then `decodePayload` decodes the plaintext by `schema/SCHEMA.md`'s reading
+  rules (an all-optional struct parsed with `.use_last`). A payload that does not read gives an
+  unreadable task whose `unreadable` is the reason (`not_ciphertext`, `does_not_decrypt`,
+  `not_a_task`); no payload bytes are kept. `encodePayload` writes one.
   `Status`/`Priority` are string enums with an unknown-value `jsonParse` fallback.
 - `src/core/rules.zig` — the client-side rules the server does not enforce, pure: `encodeId`
   (16 random bytes the caller supplies → the 26-character ULID text), `created`/`edited` (the
@@ -216,8 +221,10 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   seals it; `open` returns the padded plaintext, or `NotCiphertext`/`DoesNotDecrypt`. std's
   base64 decoder already refuses every non-canonical form, which Go's has to re-encode to catch.
 - `src/api/client.zig` — `Client`: `fetchTasks` (plain GET) and `writeTasks` (one atomic write of a
-  `rules.Write`, its payloads encoded by `task.encodePayload`) over HTTP. Each payload is decoded on
-  its own (`task.fromWire`); the envelope is strict, so a task without an id, a version or a payload
+  `rules.Write`) over HTTP. `writeRequest` encodes each payload and seals it under its task's id
+  with a nonce of its own from `io.randomSecure` — never `io.random`, which falls back to a pid
+  and clock seed. Each payload is opened and decoded on its own (`task.fromWire`, under
+  `config.key_bytes`); the envelope is strict, so a task without an id, a version or a payload
   fails the whole response with `error.BadEnvelope`. No cache (scope A) — every fetch hits the
   server. Written for a **long-lived caller**, not just the one-shot CLI:
   - **Caller-provided allocation.** `fetchTasks`/`writeTasks` both take an explicit `alloc` used for

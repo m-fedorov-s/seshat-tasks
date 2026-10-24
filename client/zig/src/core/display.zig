@@ -141,7 +141,7 @@ test "priorityLabel matches the tag names the CLI already prints" {
 test "title shows placeholders for an unreadable task and a blank title" {
     try std.testing.expectEqualStrings("a", title(.{ .id = "A", .content = .{ .title = "a" }, .meta = .{} }));
     try std.testing.expectEqualStrings("(untitled)", title(.{ .id = "A", .content = .{ .title = " \t" }, .meta = .{} }));
-    try std.testing.expectEqualStrings("(unreadable)", title(.{ .id = "A", .content = .{ .title = "" }, .meta = .{}, .unreadable = "x" }));
+    try std.testing.expectEqualStrings("(unreadable)", title(.{ .id = "A", .content = .{ .title = "" }, .meta = .{}, .unreadable = .not_a_task }));
 }
 
 test "truncate is codepoint-safe and never splits a multi-byte character" {

@@ -293,7 +293,7 @@ pub const Model = struct {
                 .scheduled_at = src.content.scheduled_at,
             },
             .meta = src.meta,
-            .unreadable = if (src.unreadable) |raw| try a.dupe(u8, raw) else null,
+            .unreadable = src.unreadable,
         };
 
         // Build the new Index BEFORE anything old is torn down. Its maps use gpa
@@ -3159,12 +3159,12 @@ test "an unreadable task refuses space and every editor, but not x" {
     const a = std.testing.allocator;
     var broken = t("u", .none, .todo, null, &.{});
     broken.content.title = "";
-    broken.unreadable = "not json";
+    broken.unreadable = .not_a_task;
     var tasks = [_]Task{broken};
     var h: TestHarness = undefined;
     try h.setup(a, &tasks);
     defer h.deinit();
-    try std.testing.expectEqualStrings("not json", h.m.tasks[0].unreadable.?);
+    try std.testing.expectEqual(taskmod.Unreadable.not_a_task, h.m.tasks[0].unreadable.?);
 
     try h.key(.{ .char = ' ' });
     try std.testing.expect(h.last == .none);

@@ -1,9 +1,9 @@
 // Command seshat-seed imports tasks into a seshat server through POST /api/tasks/write. It
 // reads the body of the old server's GET /api/tasks/get, `{"tasks": [{id, content, meta}, …]}`,
 // gives every task a fresh id, rewrites every child_ids entry through the old-to-new map (an
-// entry naming no task in the file is kept as it is), and moves the timestamps into the
-// payload. It validates nothing. A second run imports every task again, so a failed import
-// is redone on a new user.
+// entry naming no task in the file is kept as it is), moves the timestamps into the payload,
+// and seals each payload under the account key given as -key. It validates nothing. A second
+// run imports every task again, so a failed import is redone on a new user.
 package main
 
 import (
@@ -36,8 +36,9 @@ func die(format string, args ...any) {
 	os.Exit(1)
 }
 
-// importTasks gives every task a fresh id and rewrites child_ids through the old-to-new map.
-func importTasks(old []task.Task) []wire.Create {
+// importTasks gives every task a fresh id, rewrites child_ids through the old-to-new map and
+// seals each payload under k.
+func importTasks(old []task.Task, k task.Key) []wire.Create {
 	ids := make(map[string]string, len(old))
 	for _, t := range old {
 		ids[t.ID] = task.NewID()
@@ -54,7 +55,7 @@ func importTasks(old []task.Task) []wire.Create {
 			}
 		}
 		t.Content.ChildIDs = kids
-		out = append(out, task.ToCreate(t))
+		out = append(out, wire.Create{ID: t.ID, Payload: task.Seal(k, t.ID, task.EncodePayload(t))})
 	}
 	return out
 }
@@ -135,14 +136,19 @@ func postWrite(client *http.Client, url, token string, req wire.WriteRequest) er
 func main() {
 	url := flag.String("url", "http://127.0.0.1:8799", "seshat server base URL")
 	token := flag.String("token", "", "auth token (sent verbatim in the Authorization header)")
+	key := flag.String("key", "", "the account key, 64 hex characters")
 	flag.Parse()
 
 	if *token == "" {
 		die("-token is required")
 	}
+	k, err := task.ParseKey(*key)
+	if err != nil {
+		die("-key: %v", err)
+	}
 	args := flag.Args()
 	if len(args) != 1 {
-		die("usage: seshat-seed -url URL -token TOKEN FILE.json")
+		die("usage: seshat-seed -url URL -token TOKEN -key KEY FILE.json")
 	}
 	raw, err := os.ReadFile(args[0])
 	if err != nil {
@@ -155,7 +161,7 @@ func main() {
 		die("parse %s: %v", args[0], err)
 	}
 
-	creates := importTasks(old.Tasks)
+	creates := importTasks(old.Tasks, k)
 	client := &http.Client{Timeout: 30 * time.Second}
 	if err := postChunks(client, *url, *token, creates); err != nil {
 		die("%v", err)
