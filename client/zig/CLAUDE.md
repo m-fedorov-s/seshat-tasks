@@ -308,7 +308,9 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
     outstanding mutation — a refused key is dropped, never queued), `Event`, `Command`, and
     `update(gpa, m, ev) !Command`. `recompute` is the single funnel: select → score → rank →
     rows → re-resolve the cursor → scroll. Reuses `core/edit.zig`'s `Patch`/`applyPatch`/
-    `parseDate`/`validate` and `core/filterspec.zig` unchanged.
+    `parseDate`/`validate` and `core/filterspec.zig` unchanged. **The stop:** `no_task_opens`
+    quits from any mode, and `app.run` returns `error.NoTaskOpens` after its teardown. `a` is
+    refused while `load_failed` holds: under a wrong key, that task would disable the stop.
   - `render.zig` — paints a `Model` onto a `vaxis.Window`: header (scope · sort · rows n–m of N ·
     overdue count · `saving…`), ledger, optional detail pane, rule, footer (prompt > status line >
     key bar). Maps `core/display.zig`'s `Style` to a `vaxis.Style` — that mapping is the only

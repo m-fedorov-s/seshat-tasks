@@ -394,7 +394,8 @@ fn runTui(
     // `init.gpa`, NOT the process arena: a TUI session is long-lived and frees as
     // it goes (per-request arenas, editor buffers, the model's own arenas), and an
     // arena's no-op `free` would turn every refresh into permanent growth.
-    try app.run(init.io, init.gpa, init.environ_map, client, filters, strategy, filter_expr);
+    app.run(init.io, init.gpa, init.environ_map, client, filters, strategy, filter_expr) catch |err|
+        return reportApiError(client, err);
 }
 
 // auto -> on only if stdout is a TTY and NO_COLOR is unset; --no-color forces off.
