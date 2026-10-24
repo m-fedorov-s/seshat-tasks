@@ -111,10 +111,11 @@ Create `secrets/bot.json`:
 
 `http://seshat:8799` is the server's name on the stack's own network. Each entry of `users` is one
 Telegram user, with that user's token and the `key` from their own `config.json`, which the bot
-uses to read and write their tasks. **This file holds every bot user's seshat token and key in
-cleartext**: whoever can read it can read and change those users' tasks. It is the most sensitive
-file here. Give it to the container's user the same way, then start the stack with the `bot`
-profile:
+uses to read and write their tasks. If that account is still empty (yours, from step 3, is), add
+one task from its client first: on an empty account the bot cannot tell a wrong key. **This file
+holds every bot user's seshat token and key in cleartext**: whoever can read it can read and
+change those users' tasks. It is the most sensitive file here. Give it to the container's user the
+same way, then start the stack with the `bot` profile:
 
 ```sh
 docker run --rm -v "$PWD/secrets":/s alpine \
@@ -128,10 +129,9 @@ A good start logs `seshat bot started, server=http://seshat:8799, users=1`; stra
 command that should include the bot needs `--profile bot` as well. To change `bot.json`
 afterwards, edit it as root, or `rm -f` it, create it again and repeat the chown; then
 `docker compose --profile bot restart seshat-bot`. To add a user, get their Telegram id, their
-token and their key from them. If their account is still empty, have them add one task from their
-client first: on an empty account the bot cannot tell a wrong key. Then add their entry and
-restart the bot the same way.
-[`client/bot/README.md`](../client/bot/README.md) covers the bot itself.
+token and their key from them, have them add that first task if their account is empty, then add
+their entry and restart the bot the same way. [`client/bot/README.md`](../client/bot/README.md)
+covers the bot itself.
 
 ## Configuration
 
@@ -248,8 +248,8 @@ with its source, where the admin token came from, and the address it listens on.
 - `seshat-bot` logs
   `error: telegram user 123456789: none of this account's tasks opens with the key in bot.json (tasks: 12)`.
   That user's `key` in `secrets/bot.json` is not the one their client uses. The bot told them
-  so. Copy the key again from their `config.json` into `secrets/bot.json`, then restart the bot
-  as step 4 says.
+  so. Copy the key again from their `config.json` into `secrets/bot.json`, editing the file and
+  restarting the bot as step 4 says.
 - **`403` on everything**, a plain `curl http://127.0.0.1:8799/` included, is the correct answer
   to a missing or wrong token. The server is up.
 - **`exec: "sh": executable file not found`.** The images contain no shell. To look inside the
