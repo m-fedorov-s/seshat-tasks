@@ -297,8 +297,7 @@ fn editorCommand(io: std.Io, env: *const std.process.Environ.Map) []const u8 {
 // case is that the editor is uninstalled between this check and the spawn, and
 // the spawn then reports the same FileNotFound it would have reported anyway.
 fn onPath(io: std.Io, env: *const std.process.Environ.Map, name: []const u8) bool {
-    // Matches std.Io.Threaded's `default_PATH`.
-    const path_var = nonBlank(env.get("PATH")) orelse "/usr/local/bin:/bin/:/usr/bin";
+    const path_var = nonBlank(env.get("PATH")) orelse std.Io.Threaded.default_PATH;
     var dirs = std.mem.tokenizeScalar(u8, path_var, ':');
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     while (dirs.next()) |dir| {
