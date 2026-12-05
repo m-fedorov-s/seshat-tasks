@@ -3,7 +3,7 @@ const std = @import("std");
 // Each file is its own anonymous module so src/shell.zig can @embedFile it: @embedFile
 // cannot escape a module root, but a module can be rooted anywhere — see
 // https://ziglang.org/learn/build-system/#embed-file
-// REQUIRED INPUT: a missing path is `failed to check cache: '…' file_hash FileNotFound`.
+// REQUIRED INPUT: a missing path is `failed opening "…": FileNotFound`.
 const shell_files = .{
     .{ "shell_fish_completions", "../shell/fish/completions/seshat.fish" },
     .{ "shell_fish_conf_d", "../shell/fish/conf.d/seshat.fish" },

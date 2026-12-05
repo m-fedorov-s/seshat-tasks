@@ -138,7 +138,7 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   `b.path("../shell/…")`) on **both** the exe and the test
   artifact — the documented mechanism, see the build-system guide's "Producing Assets for
   `@embedFile`". All five files are a **required build input**: delete one and `zig build` fails
-  with `error: failed to check cache: '…' file_hash FileNotFound`. Edits to them are cache-tracked
+  with `error: failed opening "…": FileNotFound`. Edits to them are cache-tracked
   by content. Two tests: every blob is non-empty, and the fish completion carries an
   `-a <subcommand>` entry for every subcommand (a drift alarm — the completions are hand-written).
 - `src/core/view.zig` — the pure view layer: `Index` (id→Task + which ids are referenced as
