@@ -21,6 +21,8 @@ fn addShellFiles(b: *std.Build, m: *std.Build.Module) void {
 // the failure path, so reading it reads `undefined` and rejects every good result. A
 // non-zero exit already arrives as error.ExitCodeFailure.
 fn gitDescribe(b: *std.Build) ?[]const u8 {
+    // git's state is not a configure-cache input; without this the version goes stale.
+    b.graph.poisonCache();
     var code: u8 = undefined;
     const out = b.runAllowFail(
         &.{ "git", "describe", "--tags", "--always", "--dirty" },

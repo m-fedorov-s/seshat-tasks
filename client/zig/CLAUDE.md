@@ -15,7 +15,10 @@ zig test src/<file>.zig # run a single file's unit tests directly (fastest itera
 
 **Version string, and building without `.git`.** `build.zig` derives `--version` from
 `-Dversion=<string>` if it is **non-empty**, else `git describe --tags --always --dirty`, else the
-literal `dev` — it no longer aborts, so an exported tree still builds. Caveat: `runAllowFail` spawns
+literal `dev` — it no longer aborts, so an exported tree still builds. `gitDescribe` calls
+`b.graph.poisonCache()`: git's state is not an input that Zig 0.17's configure cache tracks, so
+without it a commit or an edit would leave `--version` stale. Every build without `-Dversion`
+therefore reruns `build.zig`. Caveat: `runAllowFail` spawns
 without setting a cwd, so `git describe` resolves against wherever `zig build` was *invoked*, not
 the build root — `zig build --build-file …` from outside the repo silently reports `dev`.
 
