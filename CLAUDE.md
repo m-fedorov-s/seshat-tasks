@@ -41,7 +41,7 @@ directory under `/tmp`.
   `/api/admin/users/{add,list,delete}`. Config keys, `SESHAT_*` variables, defaults: `README.md`.
 - `schema/` — the shared task contract: `task.schema.json`, `SCHEMA.md`, golden `fixtures/`.
   Both clients' halves run in `make schema-test`.
-- `client/zig/` — the canonical client (Zig 0.16): the `seshat` CLI and a full-screen TUI.
+- `client/zig/` — the canonical client (Zig 0.17): the `seshat` CLI and a full-screen TUI.
   Commands, flags and keys: `README.md`; internals and build gotchas: `client/zig/CLAUDE.md`.
 - `client/bot/` — a Go Telegram bot client (`package main`) over the same server API; `main.go`
   is the only place Telegram's own types are touched. Any non-command message becomes a task,

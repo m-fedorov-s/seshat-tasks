@@ -6,7 +6,7 @@ user and writes its token to `dev/client.json` (generated, gitignored). The serv
 `localhost:8799`. (The generated data file `dev/seshat-dev.db` is gitignored.)
 
 ## One-time prerequisites
-- Go (for the server), Zig 0.16 (for the client), and `jq` (for the seed script).
+- Go (for the server), Zig 0.17 (for the client), and `jq` (for the seed script).
 - `curl`, `awk`, `seq` and `timeout` — needed by `test/broken-pipe.sh` (`make client-integration-test`).
 
 ## Quick start

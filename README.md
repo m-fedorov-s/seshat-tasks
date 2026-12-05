@@ -35,7 +35,7 @@ You pick a status from a list instead of remembering which key sets it.
 
 ```sh
 cd server && go build -o seshat . && cd ..
-cd client/zig && zig build && cd ../..     # needs Zig 0.16
+cd client/zig && zig build && cd ../..     # needs Zig 0.17
 ```
 
 `make install` builds the client in `ReleaseSafe` mode and installs it to `~/.local/bin` (set
@@ -242,7 +242,7 @@ holds your key too, so whoever runs it can read and change your tasks: see
 | `internal/wire/` | A task as the server stores and serves it, and the bodies of the task endpoints: shared by the server, the bot and `test/seed`. |
 | `internal/task/` | The client side of the task model as Go types: the payload codec and cipher, and the rules the clients enforce, shared by the bot and `test/seed`. |
 | `schema/` | The `Task` contract shared across languages — JSON Schema, prose, and golden fixtures. |
-| `client/zig/` | The canonical client (Zig 0.16). CLI plus TUI; see [`client/zig/CLAUDE.md`](client/zig/CLAUDE.md). |
+| `client/zig/` | The canonical client (Zig 0.17). CLI plus TUI; see [`client/zig/CLAUDE.md`](client/zig/CLAUDE.md). |
 | `client/shell/` | Shell integration files (fish in fisher layout, bash, zsh); a required build input of `client/zig/`, embedded and printed by `seshat completions`/`init`. |
 | `client/bot/` | A Go Telegram bot: capture a task from any message, browse with `/list`/`/find`, edit per-field through inline keyboards. Long-polling, no inbound port. See [`client/bot/README.md`](client/bot/README.md). |
 | `docker/` | The server and bot images, the compose stack that runs them, and the operator guide: [`docker/README.md`](docker/README.md). |

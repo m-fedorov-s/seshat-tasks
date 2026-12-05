@@ -94,8 +94,7 @@ fn toKey(k: vaxis.Key) ?model.Key {
 
     // The ordinary typing path. `text` is set by both the legacy parser and the
     // Kitty protocol (libvaxis negotiates `report_text = true` by default), and
-    // by the time an event reaches us through the loop it is a stable,
-    // GraphemeCache-owned copy rather than the parser's scratch buffer — so a
+    // it is decoded before `toKey` returns, so nothing keeps the slice and a
     // `.char` handed to the model is safe to read for the duration of `update`.
     if (k.text) |txt| {
         const cp = std.unicode.utf8Decode(txt) catch return null;
@@ -204,8 +203,8 @@ fn runRequest(client: *api.Client, loop: *Loop, req: *Request, job: Job, cmd: st
     const ev: model.Event = perform(a, client, job, cmd) catch |err| failEvent(a, client, err);
     // Posting is the LAST thing the worker does, which is what makes the
     // `future.await` in `retire` return immediately rather than block the loop.
-    // A failed post (the queue is 512 deep, so effectively only cancelation) just
-    // means this request is reclaimed by `drainRequests` at shutdown instead.
+    // A failed post (cancelation, or a queue closed by a stop or a failed input
+    // thread) leaves this request for `drainRequests` to reclaim at shutdown.
     loop.postEvent(.{ .result = .{ .req = req, .event = ev } }) catch {};
 }
 
@@ -217,11 +216,11 @@ fn runRequest(client: *api.Client, loop: *Loop, req: *Request, job: Job, cmd: st
 const Shell = struct {
     tty: *vaxis.Tty,
     // TTY OWNERSHIP. `vaxis.Tty` has no "already closed" state — `deinit` calls
-    // `tcsetattr` and `close` unconditionally — so the one thing that closes it
-    // and reopens it has to say whether the reopen worked. True iff `tty` holds
-    // an open handle; `run`'s teardown closes it only then, because closing the
-    // same descriptor twice can take out an unrelated one a worker has since
-    // opened.
+    // `tcsetattr` and `close` unconditionally (macOS skips the `close`) — so the
+    // one thing that closes it and reopens it has to say whether the reopen
+    // worked. True iff `tty` is inited and not yet deinited; `run`'s teardown
+    // closes it only then, because closing the same descriptor twice can take
+    // out an unrelated one a worker has since opened.
     tty_live: *bool,
     vx: *vaxis.Vaxis,
     env: *const std.process.Environ.Map,
@@ -395,7 +394,7 @@ fn stripFinalNewline(text: []const u8) []const u8 {
 // A single-use path in the system temp directory. UNPREDICTABLE by
 // construction: a fixed or pid-derived name in a world-writable directory is a
 // symlink-attack target — whoever wins the race owns whatever the create call
-// then follows. 128 bits of CSPRNG entropy from `io.random` (0.16 has no
+// then follows. 128 bits of CSPRNG entropy from `io.random` (0.17 has no
 // `std.crypto.random`; entropy comes off the `std.Io` instance, and a
 // clock-seeded `DefaultPrng` would be guessable by exactly the attacker who
 // cares) plus `.exclusive` on the create, so a name that somehow already exists
@@ -442,10 +441,8 @@ fn resumeTui(io: std.Io, sh: Shell, loop: *Loop, tty_buf: []u8) void {
     // describes what was on it before the suspend — so the next diff would emit
     // almost nothing onto a blank screen. Force a full repaint.
     vx.queueRefresh();
-    // And the terminal may have been RESIZED while the editor owned it: the
-    // SIGWINCH that reported it hit a closed handle. Re-report it through the
-    // path the loop already has, which reallocates the screen and the model's
-    // viewport together.
+    // A SIGWINCH while the editor ran reached no handler: `runEditor` removed it.
+    // Re-post the size so the screen and the model's viewport resize together.
     if (tty.getWinsize()) |ws| {
         loop.postEvent(.{ .winsize = ws }) catch {};
     } else |_| {}
@@ -454,16 +451,14 @@ fn resumeTui(io: std.Io, sh: Shell, loop: *Loop, tty_buf: []u8) void {
 /// Suspend the TUI, hand the terminal to the user's editor, and take it back.
 ///
 /// Returns the edited text (allocated from `alloc`), or `null` for CANCEL — the
-/// editor exited non-zero, or the text came back unchanged (spec §5).
+/// editor exited non-zero, or the text came back unchanged.
 ///
 /// There is no vaxis suspend API; this composes one, and the ORDER is the whole
 /// function. Two steps produce symptoms that surface nowhere near their cause:
 ///
-///  1. **`loop.stop()` FIRST**, before anything is spawned. `stop` unblocks its
-///     reader thread by writing a device-status-report and letting that thread
-///     consume the terminal's reply. Spawn first and the EDITOR consumes the
-///     reply instead — a stray escape sequence in its input, and a terminal that
-///     misbehaves long after this function returned.
+///  1. **`loop.stop()` FIRST**, before anything is spawned. `stop` cancels its
+///     reader thread; spawn first and a live reader competes with the editor for
+///     the terminal's input.
 ///  2. **`tty.deinit()` before the re-init.** `vaxis.Tty.init` installs a
 ///     process-global SIGWINCH handler and parks the Tty in a `global_tty`
 ///     singleton, so the old one has to be dead before a new one exists.
@@ -582,11 +577,12 @@ fn execute(
             const seed = retainedText(sh.m) orelse o.initial;
             const text = runEditor(io, a, sh, loop, seed) catch |err| {
                 // A $EDITOR that will not start is a typo in a shell profile,
-                // not a reason to tear the session down — and `runEditor`'s own
-                // `defer` has already put the terminal back. End the descent as
-                // a cancel so the user is not parked in an empty editor, then
-                // say why. TWO requests because `retire` frees an arena as soon
-                // as its event is consumed, and the message lives in one.
+                // not a reason to tear the session down — and once the terminal
+                // was handed over, `runEditor`'s own `defer` has already tried
+                // to put it back. End the descent as a cancel so the user is
+                // not parked in an empty editor, then say why. TWO requests
+                // because `retire` frees an arena as soon as its event is
+                // consumed, and the message lives in one.
                 const failure = try newRequest(gpa, pending);
                 // NAME THE PROGRAM. Without it, a missing `vi` and a typo in
                 // the user's own $EDITOR produce the identical opaque line, and
@@ -685,8 +681,8 @@ fn retire(io: std.Io, gpa: std.mem.Allocator, pending: *std.ArrayList(*Request),
 // Shutdown. A worker holds pointers to `loop` and `client`, both of which die
 // with `run`'s stack frame, so every outstanding request must be awaited before
 // we return — awaiting is the only thing that proves the worker has stopped
-// touching them. Its posted event lands in a queue nobody will read; that is
-// fine, the queue is just memory and dies with the loop.
+// touching them. Its posted event lands in a queue nobody will read (or a closed
+// one refuses it); that is fine, the queue is just memory and dies with the loop.
 fn drainRequests(io: std.Io, gpa: std.mem.Allocator, pending: *std.ArrayList(*Request)) void {
     for (pending.items) |req| {
         req.future.await(io);
@@ -796,7 +792,7 @@ pub fn run(
     vx.queryTerminal(tty.writer(), .fromSeconds(1)) catch {};
 
     // `vx.resize` MUST run at least once before the first `vx.render` (Vaxis
-    // starts with a zero-size screen and `render` asserts the buffer matches).
+    // starts with a zero-size screen, so a render before any resize draws nothing).
     // The loop's synthetic winsize normally does this, but it races the startup
     // fetch's result event, so size the screen explicitly and tell the model the
     // same thing. The synthetic event repeats both, harmlessly.
@@ -1009,7 +1005,7 @@ test "the resolved editor actually spawns and is waited on" {
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
     }
 
-    // A BARE name, which is the half the bug turned on: Zig 0.16's
+    // A BARE name, which is the half the bug turned on: Zig 0.17's
     // `std.process.spawn` does resolve it against PATH rather than requiring an
     // absolute path (that was the first hypothesis, and it is wrong). `true` is
     // POSIX, reads nothing, and exits 0.

@@ -17,7 +17,7 @@ fn addShellFiles(b: *std.Build, m: *std.Build.Module) void {
         m.addAnonymousImport(f[0], .{ .root_source_file = b.path(f[1]) });
 }
 
-// DO NOT add an `if (code != 0) return null;` here: runAllowFail writes `out_code` only on
+// DO NOT add an `if (code != 0) return null;` here: runAllowFail writes `exit_code` only on
 // the failure path, so reading it reads `undefined` and rejects every good result. A
 // non-zero exit already arrives as error.ExitCodeFailure.
 fn gitDescribe(b: *std.Build) ?[]const u8 {

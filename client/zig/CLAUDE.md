@@ -1,8 +1,8 @@
 # seshat client — Zig rewrite
 
-The canonical seshat client (the standalone fish client has been retired). **Targets Zig 0.16**,
-which made breaking changes to the I/O and stdlib APIs — when in doubt, check the actual installed
-std source rather than relying on memory or pre-0.16 examples.
+The canonical seshat client (the standalone fish client has been retired). **Targets Zig 0.17**,
+whose I/O and stdlib APIs differ from older Zig's — when in doubt, check the actual installed
+std source rather than relying on memory or pre-0.17 examples.
 
 ## Build & test
 
@@ -15,12 +15,12 @@ zig test src/<file>.zig # run a single file's unit tests directly (fastest itera
 
 **Version string, and building without `.git`.** `build.zig` derives `--version` from
 `-Dversion=<string>` if it is **non-empty**, else `git describe --tags --always --dirty`, else the
-literal `dev` — it no longer aborts, so an exported tree still builds. `gitDescribe` calls
-`b.graph.poisonCache()`: git's state is not an input that Zig 0.17's configure cache tracks, so
-without it a commit or an edit would leave `--version` stale. Every build without `-Dversion`
-therefore reruns `build.zig`. Caveat: `runAllowFail` spawns
+literal `dev` — it no longer aborts, so an exported tree still builds. Caveat: `runAllowFail` spawns
 without setting a cwd, so `git describe` resolves against wherever `zig build` was *invoked*, not
 the build root — `zig build --build-file …` from outside the repo silently reports `dev`.
+`gitDescribe` calls `b.graph.poisonCache()`: git's state is not an input that Zig 0.17's configure
+cache tracks, so without it a commit or an edit would leave `--version` stale. Every build without
+`-Dversion` therefore reruns `build.zig`.
 
 **Build flags.** `zig build` takes the standard `-Dtarget=<triple>` / `-Doptimize=<mode>` plus
 `-Dstrip` (omit debug info; `make install` does **not** use it, so stack traces stay readable)
@@ -68,7 +68,7 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   `--version`, `completions` and `init` are all handled **before the config load** (they have to
   work on a machine with no config file and possibly no `$HOME`);
   `completions`/`init` print blobs embedded from `client/shell/` — see `src/shell.zig`. Uses the
-  0.16 `std.process.Init` entry signature: `pub fn main(init:
+  0.17 `std.process.Init` entry signature: `pub fn main(init:
   std.process.Init) !void`. Pulls allocator from `init.arena`, args from `init.minimal.args`, env
   from `init.environ_map`, and passes `init.io` (the `std.Io` instance) down into all I/O.
   Owns the `show` flag declaration (`show_specs`) and `runShow`, which wires the view pipeline
@@ -262,7 +262,7 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   - **One chokepoint, and every request is deadlined.** `requestInner` is the only place in the
     whole client that constructs a `std.http.Client`; `request` wraps it in `deadlined`, which races
     it against `Io.sleep` inside an `Io.Select` and cancels the loser — the babysitter-task pattern
-    upstream recommends (ziglang/zig#31098), since 0.16's HTTP client has no timeout at all.
+    upstream recommends (ziglang/zig#31098), since 0.17's HTTP client has no timeout at all.
     `fetchTasks`/`postJson` interpret the status and parse *outside* the deadline, so a cancelled
     task can only discard a body buffer. Four rules, all load-bearing: (1) **`cancelDiscard` on
     every path out** of `deadlined` — the `Select` owns locals, and returning with a task still live
@@ -385,13 +385,14 @@ this client against it. Handy for eyeballing rendering. (`make dev-server` / `ma
   `schema/fixtures/forest/`, and seals, opens and refuses `schema/fixtures/sealed.json` (run by
   `make schema-test` alongside the Go side).
 
-## Zig 0.16 API notes (learned the hard way)
+## Zig 0.17 API notes (learned the hard way)
 
-These are the 0.16 patterns this codebase relies on. The new I/O model threads an explicit
+These are the 0.17 patterns this codebase relies on. The new I/O model threads an explicit
 `std.Io` value through file/socket/http operations.
 
 - **Files:** `std.Io.Dir.cwd().openFile(io, path, .{})`; read via `file.reader(io, &.{})` then
-  `reader.interface.allocRemaining(allocator, .limited(n))`.
+  `reader.interface.allocRemaining(allocator, .limited(n))`, which admits exactly n bytes (n
+  accepted, n+1 an error).
 - **Stdout:** `std.Io.File.stdout().writer(io, &.{})`, then `.interface.print(...)`.
 - **HTTP:** `std.http.Client{ .io = io, .allocator = alloc }`; `client.request(.GET, uri, .{...})`,
   `req.sendBodiless()`, `req.receiveHead(&redirect_buffer)`, `response.reader(&.{})`.
@@ -404,7 +405,7 @@ These are the 0.16 patterns this codebase relies on. The new I/O model threads a
 - **JSON serialize:** `var aw: std.Io.Writer.Allocating = .init(alloc); var w = std.json.Stringify{
   .writer = &aw.writer, .options = .{} }; try w.write(payload);` → body bytes = `aw.written()`.
   Enums serialize as their tag-name string by default.
-- **No `std.time.timestamp()` in 0.16.** Wall-clock seconds come from the I/O instance:
+- **No `std.time.timestamp()` in 0.17.** Wall-clock seconds come from the I/O instance:
   `@divTrunc(std.Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_s)` (the `.nanoseconds`
   field is `i96`, so use `@divTrunc` + `@intCast` to `i64`).
 - **No `std.posix.isatty`.** TTY detection is `std.Io.File.stdout().isTty(io)` → `Io.Cancelable!bool`
@@ -425,24 +426,25 @@ These are the 0.16 patterns this codebase relies on. The new I/O model threads a
 Added as the `vaxis` dependency in `build.zig.zon`, pinned to a commit sha (not a tag — see below).
 Imported as `@import("vaxis")` from `src/tui/render.zig` and `src/tui/app.zig` (the only two files
 allowed to — see the `src/tui/` boundary above), wired in `build.zig` via
-`b.dependency("vaxis", .{ .target = b.graph.host, .optimize = .Debug })` then
+`b.dependency("vaxis", .{ .target = target, .optimize = optimize })` then
 `.root_module.addImport("vaxis", vaxis_dep.module("vaxis"))` on **both** the exe and the test
 artifact. Pulls in `zigimg` (non-lazy) and `uucode` (lazy) transitively — three packages total,
 matching upstream's own `build.zig.zon`. It is what makes the binary ~35 MB.
 
 The notes below were established with a throwaway `src/spike.zig` (`zig build spike`), which has
 since been **deleted** — the real TUI subsumes it, and a second reachable `main` next to the CLI
-is a liability. Re-verify against the installed dependency source (`~/.cache/zig/p/…`), not
+is a liability. Re-verify against the installed dependency source (`client/zig/zig-pkg/…`), not
 against a spike that no longer exists.
 
-**Pinning note:** upstream `rockorager/libvaxis` has no `v0.6.0` git tag (`git ls-remote --tags`
-tops out at `v0.5.1`), but `main`'s current HEAD already declares `.version = "0.6.0"` in its own
-`build.zig.zon` with exactly the expected non-lazy-zigimg/lazy-uucode shape. `build.zig.zon` here
-pins to that HEAD commit sha directly (an immutable sha, not a moving branch ref) rather than a
-tag. If upstream later tags `v0.6.0` on a different commit, or moves `main` past this state, re-fetch
+**Pinning note:** upstream `rockorager/libvaxis` had no `v0.6.0` git tag on 2026-10-24, when the
+pin was chosen (`git ls-remote --tags` topped out at `v0.5.1`), but `main`'s HEAD then, `bb94364`
+(committed 2026-10-21), already declares `.version = "0.6.0"` and `.minimum_zig_version = "0.17.0"`
+in its own `build.zig.zon`, with a non-lazy zigimg and a lazy uucode. `build.zig.zon` here pins to
+that commit sha directly (an immutable sha, not a moving branch ref) rather than a tag.
+If upstream later tags `v0.6.0` on a different commit, or moves `main` past this state, re-fetch
 and re-verify against the notes below before trusting them.
 
-The 0.16 `std.Io`-threaded model applies throughout — same pattern as the rest of this codebase.
+The 0.17 `std.Io`-threaded model applies throughout — same pattern as the rest of this codebase.
 
 - **`Tty`:** platform-selected type (`vaxis.Tty` = `PosixTty` on Linux). `Tty.init(io: std.Io,
   buffer: []u8) !Tty` opens `/dev/tty` and puts it in raw mode (fails with `error.NoDevice` if
@@ -485,11 +487,15 @@ The 0.16 `std.Io`-threaded model applies throughout — same pattern as the rest
     handler and skips a second `installResizeHandler()`, so code that deinits and re-inits the
     `Tty` calls `uninstallResizeHandler()` before the deinit and `installResizeHandler()` after
     the re-init (`runEditor`, `resumeTui`).
-  - `loop.stop() void` sets a quit flag, nudges the tty with a bogus write to unblock the read, and
-    joins the background thread. No error return — safe to call from a `defer`.
+  - `loop.stop() void` closes the queue and cancels the reader thread, waiting for it to exit; it
+    writes nothing to the tty, and with no thread it does nothing. No error return — safe to call
+    from a `defer`.
   - `loop.nextEvent() !T` blocks until an event is available (note: `!T`, must be `try`'d — the
     brief's example omitted the `try`). `loop.postEvent(event: T) !void` pushes synthetically
-    (blocks if the 512-deep queue is full); `loop.tryPostEvent` is the non-blocking form.
+    (blocks if the 512-deep queue is full); `loop.tryPostEvent` is the non-blocking form. Once a
+    stop or a failed input thread has closed the queue and it is drained, `nextEvent` returns
+    `error.Closed` (or that thread's error); `postEvent` returns the same error as soon as the
+    queue is closed.
   - The `Event` union you pass as `T` only needs the variants you care about — `Loop` uses
     `@hasField(Event, "key_press")` etc. internally and silently drops event kinds your union
     doesn't declare a field for.
@@ -507,9 +513,9 @@ The 0.16 `std.Io`-threaded model applies throughout — same pattern as the rest
   overflow**, so the identical chain silently corrupts the row. If you are chaining, `.none` is
   load-bearing, not a stylistic choice.
 - **`Window.gwidth(str: []const u8) u16`:** the terminal-capability-aware display width of a
-  string (uses the screen's `width_method`). Two uses in `tui/render.zig`: reserving the trailing
-  columns of a ledger row before handing the remainder to `display.truncate`, and converting a
-  `LineEditor`'s **byte** cursor into a **column** for `showCursor`.
+  string (uses the screen's `width_method`). Uses in `tui/render.zig` include reserving the
+  trailing columns of a ledger row before handing the remainder to `display.truncate`, and
+  converting a `LineEditor`'s **byte** cursor into a **column** for `showCursor`.
 - **`Window.showCursor(col: u16, row: u16)` / `Window.hideCursor()`:** set/clear the screen's
   cursor position and visibility. `showCursor` already adds the window's own `x_off`/`y_off` and
   silently no-ops when the coordinate falls outside the window, so a prompt drawn in a 1-row footer
@@ -531,7 +537,7 @@ The 0.16 `std.Io`-threaded model applies throughout — same pattern as the rest
 - **`vx.resize(alloc, tty: *std.Io.Writer, winsize: Winsize) !void`:** (re)allocates the internal
   screen buffers to the new size and issues a hardware clear. **Must be called at least once
   before the first `vx.render`** — `Vaxis.init` starts with a zero-size screen
-  (`screen = .{}`), and `render` asserts `screen.buf.len == width*height`. In practice the loop's
+  (`screen = .{}`), so a render before the first resize draws nothing. In practice the loop's
   automatic first `.winsize` event (see above) makes this happen naturally if the event loop drives
   `resize` before the first `window()`/`render()` call.
 - **`vx.render(tty: *std.Io.Writer) !void`:** diffs the current screen against the last-rendered
@@ -544,11 +550,11 @@ The 0.16 `std.Io`-threaded model applies throughout — same pattern as the rest
   hazard (upstream-documented, on `Key.matchText`):** `text` points into the parser's per-event
   scratch buffer and is only valid until the next event is decoded — a caller that retains a `Key`
   past that point (e.g. queues it to another thread) must copy `text` first, or it races the parser
-  overwriting its buffer. This is safe on the path Task 18 will actually use: `Loop`'s internal
+  overwriting its buffer. This is safe on the path the TUI uses: `Loop`'s internal
   `handleEventGeneric` runs `mut_key.text = cache.put(text)` through a `GraphemeCache` before
   posting the event to the queue `nextEvent()` reads from, so `text` on an event you get back from
-  `loop.nextEvent()` is already a stable, cache-owned copy, not the raw scratch-buffer slice. Named
-  key constants
+  `loop.nextEvent()` is already a cache-owned copy, valid until vaxis's 8 KB grapheme ring wraps,
+  not the raw scratch-buffer slice. Named key constants
   are plain `u21` values on the `Key` (i.e. `vaxis.Key`) namespace — `vaxis.Key.enter` (`0x0D`),
   `.tab`, `.escape`, `.space`, `.backspace`, plus a large block of Kitty-protocol-encoded values in
   the Unicode private-use area for `.up/.down/.left/.right/.home/.end/.page_up/.page_down/.insert/

@@ -22,7 +22,7 @@ pub fn main(init: std.process.Init) !void {
         // `error.StdoutClosed` is a distinct error deliberately mapped from
         // `error.WriteFailed` ONLY at stdout write/flush sites (see `stdoutErr` below) —
         // never at api/client.zig's HTTP writes, which raise the exact same
-        // `error.WriteFailed` (a one-member error set per Zig 0.16's std.Io.Writer) for a
+        // `error.WriteFailed` (a one-member error set per Zig 0.17's std.Io.Writer) for a
         // dropped connection. A raw `error.WriteFailed` reaching this switch therefore did
         // NOT come from stdout and must fall through to the catch-all below, propagating
         // nonzero — otherwise `seshat done <id>` on a dropped connection would exit 0 while
@@ -399,7 +399,7 @@ fn runTui(
 }
 
 // auto -> on only if stdout is a TTY and NO_COLOR is unset; --no-color forces off.
-// Uses std.Io.File.isTty (Zig 0.16 API) instead of posix.isatty.
+// Uses std.Io.File.isTty (Zig 0.17 API) instead of posix.isatty.
 fn resolveColor(init: std.process.Init, no_color_flag: bool) formatter.ColorMode {
     if (no_color_flag) return .off;
     if (init.environ_map.get("NO_COLOR") != null) return .off;
@@ -754,7 +754,7 @@ const src_files = [_]struct { name: []const u8, text: []const u8 }{
 // The deadline is only non-bypassable if requestInner is the sole place an HTTP client is
 // constructed. Both needles are split (never written whole in a comment) so this file's own
 // source does not match them. Two needles because the plain struct-literal form and the
-// decl-literal form (a type annotation assigned `.{ ... }`) are both idiomatic Zig 0.16;
+// decl-literal form (a type annotation assigned `.{ ... }`) are both idiomatic Zig 0.17;
 // neither needle alone catches both constructions.
 test "every HTTP call site is deadlined" {
     const needles = [_][]const u8{ "std.http" ++ ".Client{", ": std.http" ++ ".Client" };
