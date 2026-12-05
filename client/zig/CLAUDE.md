@@ -447,7 +447,8 @@ The 0.16 `std.Io`-threaded model applies throughout — same pattern as the rest
 - **`Tty`:** platform-selected type (`vaxis.Tty` = `PosixTty` on Linux). `Tty.init(io: std.Io,
   buffer: []u8) !Tty` opens `/dev/tty` and puts it in raw mode (fails with `error.NoDevice` if
   there's no controlling terminal — expected in a sandboxed/CI shell, not a compile error).
-  `tty.deinit()` (value receiver) restores the original termios. `tty.writer()` takes a `*Tty`
+  `tty.deinit()` (value receiver) restores the original termios and removes every SIGWINCH
+  callback, restoring `SIG_DFL`. `tty.writer()` takes a `*Tty`
   receiver and returns `*std.Io.Writer` — every `Vaxis` write call (`enterAltScreen`, `render`,
   `resize`, `deinit`) takes that same `*std.Io.Writer`, not the `Tty` itself. `tty` must therefore
   be declared `var`, not `const`.
@@ -480,7 +481,10 @@ The 0.16 `std.Io`-threaded model applies throughout — same pattern as the rest
     the first render.
   - `loop.installResizeHandler() !void` / `loop.uninstallResizeHandler()` separately register/remove
     a SIGWINCH handler so *later* terminal resizes also produce `.winsize` events (not automatic
-    from `start()` alone; call it once after `start()`).
+    from `start()` alone; call it once after `start()`). The Loop remembers that it installed its
+    handler and skips a second `installResizeHandler()`, so code that deinits and re-inits the
+    `Tty` calls `uninstallResizeHandler()` before the deinit and `installResizeHandler()` after
+    the re-init (`runEditor`, `resumeTui`).
   - `loop.stop() void` sets a quit flag, nudges the tty with a bogus write to unblock the read, and
     joins the background thread. No error return — safe to call from a `defer`.
   - `loop.nextEvent() !T` blocks until an event is available (note: `!T`, must be `try`'d — the

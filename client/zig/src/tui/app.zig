@@ -449,10 +449,7 @@ fn resumeTui(io: std.Io, sh: Shell, loop: *Loop, tty_buf: []u8) void {
         sh.lost.* = true;
         return;
     };
-    // Separate from `start()` — see client/zig/CLAUDE.md. A no-op today (the
-    // Loop remembers `resize_handler_installed` across a stop/start, and
-    // `Tty.deinit` does not clear vaxis's process-global handler), kept so this
-    // is a true mirror of `run`'s startup and stays correct if either does.
+    // Separate from `start()` — see client/zig/CLAUDE.md.
     loop.installResizeHandler() catch {};
     // `smcup` hands back a CLEARED alt-screen buffer, but `vx.screen_last` still
     // describes what was on it before the suspend — so the next diff would emit
@@ -500,6 +497,8 @@ fn runEditor(
 
     // 1. Stop reading the tty before anything else can read it.
     loop.stop();
+    // `tty.deinit()` drops the SIGWINCH callback; unregistering lets `resumeTui` add it back.
+    loop.uninstallResizeHandler();
 
     // 2. Give the terminal back. The write buffer belongs to `run`'s frame and
     // outlives both Ttys, so capture it now — the re-init needs that same
