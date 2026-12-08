@@ -1182,7 +1182,7 @@ fn refuseIfUnreadable(m: *Model, target: ?Task) !bool {
 // ↑/↓ walk FieldId's DECLARATION order, clamped at both ends — deliberately no
 // wrapping: a field list is short enough that wrapping only ever surprises.
 fn stepField(f: FieldId, delta: i8) FieldId {
-    const last: i8 = @typeInfo(FieldId).@"enum".fields.len - 1;
+    const last: i8 = @typeInfo(FieldId).@"enum".field_names.len - 1;
     const i: i8 = @intFromEnum(f);
     return @enumFromInt(std.math.clamp(i + delta, 0, last));
 }
@@ -1222,11 +1222,11 @@ fn openEditor(allocator: std.mem.Allocator, m: *Model, f: FieldId) !Command {
     const editor: Editor = switch (f) {
         // Enum fields pick from the declaration order, seeded at the current value.
         .status => .{ .pick = .{
-            .len = @typeInfo(Status).@"enum".fields.len,
+            .len = @typeInfo(Status).@"enum".field_names.len,
             .index = @intFromEnum(c.status),
         } },
         .priority => .{ .pick = .{
-            .len = @typeInfo(Priority).@"enum".fields.len,
+            .len = @typeInfo(Priority).@"enum".field_names.len,
             .index = @intFromEnum(c.priority),
         } },
         .title => .{ .line = try editors.LineEditor.init(m.gpa, c.title) },

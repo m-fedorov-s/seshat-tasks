@@ -27,9 +27,9 @@ pub const WriteResult = union(enum) {
     not_found,
 };
 
-// Zig 0.16's std.http.Client has no timeout, and neither does the socket layer under it
-// (spec §5.1/D4), so the deadline is task cancellation: Io.Select races the request against
-// Io.sleep. KNOWN GAP: macOS DNS is not cancellable (Threaded.zig:13704).
+// Zig 0.17's std.http.Client has no timeout, and neither does the socket layer under it,
+// so the deadline is task cancellation: Io.Select races the request against
+// Io.sleep. KNOWN GAP: macOS DNS is not cancellable (Threaded.zig:14171).
 
 fn Ret(comptime f: anytype) type {
     return @typeInfo(@TypeOf(f)).@"fn".return_type.?;
@@ -122,10 +122,10 @@ pub const Client = struct {
     ///
     /// INVARIANT: `cancelDiscard` on every path out after a task has been spawned —
     /// `sel`/`buf` are locals, and a live task writing into a popped frame will not
-    /// reproduce under test (std/Io.zig:1434).
+    /// reproduce under test (std/Io.zig:1563).
     /// INVARIANT: `alloc` must be an arena, and the calling thread must not touch it while
     /// the request is in flight — a cancelled task's result is dropped unfreed
-    /// (std/Io.zig:1518) and ArenaAllocator is not threadsafe.
+    /// (std/Io.zig:1647) and ArenaAllocator is not threadsafe.
     /// `concurrent`, never `async`: the async path silently runs inline when out of budget.
     /// `DeadlineExceeded`, not `Timeout`: `error.Timeout` is already reachable from Io.net.
     fn deadlined(self: *Client, comptime f: anytype, args: std.meta.ArgsTuple(@TypeOf(f))) !Payload(f) {

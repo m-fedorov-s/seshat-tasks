@@ -103,7 +103,7 @@ test "parseUtcOffset accepts well-formed offsets" {
 
 // The vectors (schema_test.zig) read their mixed-case key through parseKey.
 test "parseKey refuses anything but 64 hex characters" {
-    const lower = "0a" ** 32;
+    const lower = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
     for ([_][]const u8{ "", lower[0..63], lower ++ "0", lower[0..63] ++ "z" }) |s| {
         try std.testing.expectError(error.BadKey, parseKey(s));
     }
@@ -120,7 +120,7 @@ test "parseUtcOffset rejects malformed offsets" {
 }
 
 // The smallest config that loads, less its closing brace.
-const minimal = "{\"url\":\"http://x\",\"secret\":\"s\",\"key\":\"" ++ "0a" ** 32 ++ "\"";
+const minimal = "{\"url\":\"http://x\",\"secret\":\"s\",\"key\":\"" ++ "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a" ++ "\"";
 
 test "loadFromSlice derives key_bytes, and refuses an absent key" {
     const a = std.testing.allocator;
@@ -128,7 +128,7 @@ test "loadFromSlice derives key_bytes, and refuses an absent key" {
     defer d.deinit();
     try std.testing.expectEqual(@as([32]u8, @splat(0x0a)), d.value.key_bytes);
 
-    var o = try Config.loadFromSlice(a, minimal ++ ",\"key_bytes\":[" ++ "1," ** 31 ++ "1]}", "/home/u");
+    var o = try Config.loadFromSlice(a, minimal ++ ",\"key_bytes\":[" ++ "1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1," ++ "1]}", "/home/u");
     defer o.deinit();
     try std.testing.expectEqual(@as([32]u8, @splat(0x0a)), o.value.key_bytes);
 

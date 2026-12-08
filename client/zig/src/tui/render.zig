@@ -447,7 +447,7 @@ comptime {
     // that is never drawn — no visible selection at all, one row below the last
     // line of the pane. Adding a field without raising `pane_min_rows` now fails
     // to compile instead of failing on a 20-row terminal.
-    std.debug.assert(pane_fields.len == @typeInfo(FieldId).@"enum".fields.len);
+    std.debug.assert(pane_fields.len == @typeInfo(FieldId).@"enum".field_names.len);
     std.debug.assert(pane_fields.len == ledger.pane_min_rows);
 }
 

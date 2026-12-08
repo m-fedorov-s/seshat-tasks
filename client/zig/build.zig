@@ -3,7 +3,7 @@ const std = @import("std");
 // Each file is its own anonymous module so src/shell.zig can @embedFile it: @embedFile
 // cannot escape a module root, but a module can be rooted anywhere — see
 // https://ziglang.org/learn/build-system/#embed-file
-// REQUIRED INPUT: a missing path is `failed to check cache: '…' file_hash FileNotFound`.
+// REQUIRED INPUT: a missing path is `failed opening "…": FileNotFound`.
 const shell_files = .{
     .{ "shell_fish_completions", "../shell/fish/completions/seshat.fish" },
     .{ "shell_fish_conf_d", "../shell/fish/conf.d/seshat.fish" },
@@ -17,10 +17,12 @@ fn addShellFiles(b: *std.Build, m: *std.Build.Module) void {
         m.addAnonymousImport(f[0], .{ .root_source_file = b.path(f[1]) });
 }
 
-// DO NOT add an `if (code != 0) return null;` here: runAllowFail writes `out_code` only on
+// DO NOT add an `if (code != 0) return null;` here: runAllowFail writes `exit_code` only on
 // the failure path, so reading it reads `undefined` and rejects every good result. A
 // non-zero exit already arrives as error.ExitCodeFailure.
 fn gitDescribe(b: *std.Build) ?[]const u8 {
+    // git's state is not a configure-cache input; without this the version goes stale.
+    b.graph.poisonCache();
     var code: u8 = undefined;
     const out = b.runAllowFail(
         &.{ "git", "describe", "--tags", "--always", "--dirty" },
@@ -67,9 +69,7 @@ pub fn build(b: *std.Build) void {
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
 
     const run_step = b.step("run", "Run the app");
     run_step.dependOn(&run_cmd.step);

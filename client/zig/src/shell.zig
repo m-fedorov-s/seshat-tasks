@@ -1,6 +1,6 @@
 //! The shell-integration files, embedded at build time from `client/shell/` — the single
 //! source of truth for them. All five are a REQUIRED BUILD INPUT: delete one and `zig build`
-//! fails with `error: failed to check cache: '…' file_hash FileNotFound`. Contents are owned
+//! fails with `error: failed opening "…": FileNotFound`. Contents are owned
 //! by the Stage 3 (c) spec; the names below are module names, not paths (see `build.zig`).
 
 const std = @import("std");
